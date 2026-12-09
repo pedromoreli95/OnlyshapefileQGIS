@@ -5,7 +5,8 @@ import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsSettings, QgsVectorLayer
+from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsRenderContext, QgsSettings,
+                       QgsSymbolLayerUtils, QgsVectorLayer)
 from qgis.gui import (QgsCheckableComboBox, QgsDoubleSpinBox, QgsFileWidget, QgsFilterLineEdit, QgsMapLayerComboBox,
                       QgsProjectionSelectionWidget)
 from qgis.PyQt.QtCore import QEvent, QSize, Qt, pyqtSignal
@@ -124,6 +125,17 @@ def search_box():
 
 def pix(state, size):
     return icon(f"st_{state}").pixmap(QSize(size, size))
+
+
+def layer_icon(lyr):
+    """Símbolo da camada (cores atuais da simbologia), como no painel de camadas; genérico se não houver."""
+    r = lyr.renderer()
+    symbols = r.symbols(QgsRenderContext()) if r else []
+    if symbols:
+        return QgsSymbolLayerUtils.symbolPreviewIcon(symbols[0], QSize(16, 16))
+    return QgsApplication.getThemeIcon({PT: "/mIconPointLayer.svg", LN: "/mIconLineLayer.svg",
+                                        PG: "/mIconPolygonLayer.svg"}.get(lyr.geometryType(),
+                                                                          "/mIconGeometryCollectionLayer.svg"))
 
 
 def _filters(geoms):
@@ -362,6 +374,7 @@ class InPlaceDialog(QDialog):
         self.layers.setItemDelegate(StateDelegate(self.layers))
         self.layers.viewport().installEventFilter(self)  # clique no ícone de estado abre o pop-up
         self.layer_state = {}  # id da camada -> (estado, dica)
+        self._watched = set()
         root.addWidget(self.layers)
 
         # 3. parâmetros
@@ -459,6 +472,16 @@ class InPlaceDialog(QDialog):
             it.setData(STATE_ROLE, state)
             self.layers.blockSignals(False)
 
+    def _on_layer_changed(self, *_):
+        lyr = self.sender()
+        it = self._item(lyr.id()) if isinstance(lyr, QgsVectorLayer) else None
+        if it:
+            self.layers.blockSignals(True)
+            it.setIcon(layer_icon(lyr))
+            self.layers.blockSignals(False)
+            self.update_compat()  # refaz o texto (nome novo)
+            self.apply_layer_search()
+
     def _clear_states(self):
         self.layer_state = {}
         self.layers.blockSignals(True)
@@ -516,9 +539,12 @@ class InPlaceDialog(QDialog):
                 continue
             it = QListWidgetItem(lyr.name())
             it.setData(Qt.ItemDataRole.UserRole, lyr.id())
-            it.setIcon(QgsApplication.getThemeIcon(
-                {PT: "/mIconPointLayer.svg", LN: "/mIconLineLayer.svg", PG: "/mIconPolygonLayer.svg"}
-                .get(lyr.geometryType(), "/mIconGeometryCollectionLayer.svg")))
+            it.setIcon(layer_icon(lyr))
+            if lyr.id() not in self._watched:  # atualiza na hora se a simbologia ou o nome mudarem
+                self._watched.add(lyr.id())
+                lyr.rendererChanged.connect(self._on_layer_changed)
+                lyr.styleChanged.connect(self._on_layer_changed)
+                lyr.nameChanged.connect(self._on_layer_changed)
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Checked if lyr.id() in checked else Qt.CheckState.Unchecked)
             if lyr.id() in self.layer_state:
