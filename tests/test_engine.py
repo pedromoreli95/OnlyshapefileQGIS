@@ -198,4 +198,15 @@ out = engine.process(OP["clip"], {"OVERLAY": MASK}, m, QgsProcessingFeedback())
 plan = engine.make_plan(empty, OP["clip"], {}, f, out, False)
 assert plan.total_after == 0 and plan.risky and any("VAZIA" in w for w in plan.warnings)
 print("ok  recusas e aviso de resultado vazio")
+
+# --- busca de camadas por nome exato ou parecido
+from inplace_tools.dialog import name_matches  # noqa: E402
+assert name_matches("", "Qualquer")
+assert name_matches("vegetacao", "Vegetação nativa")          # sem acento/maiúscula
+assert name_matches("lim mun", "Limite municipal 2024")      # palavras soltas
+assert name_matches("vejetação", "Vegetação")                # erro de digitação
+assert name_matches("Lotes", "Lotes")                        # exato
+assert not name_matches("hidro", "Vegetação")
+assert not name_matches("lotes rua", "Lotes")
+print("ok  busca de camadas")
 print("TODOS OS TESTES PASSARAM —", TMP)

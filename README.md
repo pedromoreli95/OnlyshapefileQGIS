@@ -14,17 +14,21 @@ Gerar o ZIP a partir do código: `git archive -o inplace_tools.zip HEAD inplace_
 
 ## Uso
 1. **Operação** — clique num dos 12 blocos.
-2. **Camadas a modificar** — marque uma ou várias (as selecionadas no painel já vêm marcadas). Camadas
-   incompatíveis com a operação ficam acinzentadas; a camada de máscara nunca é modificada.
-3. **Parâmetros** — só os da operação escolhida.
+2. **Camadas a modificar** — marque uma ou várias (as selecionadas no painel já vêm marcadas). A busca
+   acha nomes exatos ou parecidos (ignora acentos e maiúsculas, aceita palavras soltas e pequenos erros
+   de digitação); camadas marcadas continuam sempre à vista. Camadas incompatíveis aparecem em itálico
+   com o motivo; a camada de máscara nunca é modificada. O ícone à direita de cada camada mostra o
+   estado dela em tempo real.
+3. **Parâmetros** — só os da operação escolhida; cada camada de máscara/sobreposição tem sua busca.
 4. **Abrangência e segurança** — camada inteira ou só feições selecionadas; backup; salvar na fonte.
 5. **Conferir** mostra, sem alterar nada, `antes → depois` por camada e os avisos.
    **Aplicar na camada original** executa e pede confirmação se houver exclusões, resultado vazio,
    mudança estrutural ou gravação na fonte.
 
 O painel de etapas mostra **Validar › Processar › Conferir › Backup › Aplicar**: um ícone geral por etapa
-(linha *Geral*) e um por camada. Verde = ok, amarelo = aviso (passe o mouse), vermelho = erro,
-cinza = pulada.
+(linha *Geral*) e um por camada, mais uma linha de status com o percentual durante o processamento.
+Verde = ok, amarelo = aviso (passe o mouse), vermelho = erro, cinza = pulada. Os ícones das operações
+são os nativos do QGIS.
 
 ## Operações
 | Operação | Algoritmo nativo | Geometrias |

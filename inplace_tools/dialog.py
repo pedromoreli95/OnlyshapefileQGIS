@@ -1,16 +1,19 @@
 """Janela do InPlace Tools: escolher operação → camadas → parâmetros → conferir/aplicar."""
+import re
 import traceback
+import unicodedata
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProcessingFeedback, QgsProject,
                        QgsSettings, QgsVectorLayer)
-from qgis.gui import (QgsCheckableComboBox, QgsDoubleSpinBox, QgsFileWidget, QgsMapLayerComboBox,
+from qgis.gui import (QgsCheckableComboBox, QgsDoubleSpinBox, QgsFileWidget, QgsFilterLineEdit, QgsMapLayerComboBox,
                       QgsProjectionSelectionWidget)
 from qgis.PyQt.QtCore import QSize, Qt
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import (QApplication, QButtonGroup, QStyledItemDelegate, QCheckBox, QComboBox, QDialog, QFormLayout,
                                  QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                                 QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QRadioButton, QSizePolicy,
+                                 QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QSizePolicy,
                                  QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from . import engine
@@ -24,7 +27,6 @@ GEOM_NAME = {PT: "pontos", LN: "linhas", PG: "polígonos"}
 QSS = """
 * { font-family: Arial; font-size: 9pt; color: #000000; }
 QDialog { background: #ffffff; }
-QLabel#title { font-size: 14pt; font-weight: bold; }
 QLabel#hint { font-size: 8pt; }
 QLabel#sec { font-size: 10pt; font-weight: bold; }
 QLabel#num { background: #e4e6e9; border-radius: 10px; font-weight: bold; }
@@ -101,6 +103,27 @@ class StateDelegate(QStyledItemDelegate):
             painter.drawPixmap(r.right() - 22, r.center().y() - 8, pix(state, 16))
 
 
+def _norm(text):
+    return "".join(c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c))
+
+
+def name_matches(query, name):
+    """Cada palavra da busca precisa aparecer no nome (sem acento/maiúscula) ou ser parecida com uma palavra dele."""
+    name = _norm(name)
+    words = re.findall(r"\w+", name)
+    for q in _norm(query).split():
+        if q not in name and not any(SequenceMatcher(None, q, w).ratio() >= 0.75 for w in words):
+            return False
+    return True
+
+
+def search_box():
+    w = QgsFilterLineEdit()
+    w.setPlaceholderText("Buscar camada…")
+    w.setShowSearchIcon(True)
+    return w
+
+
 def pix(state, size):
     return icon(f"st_{state}").pixmap(QSize(size, size))
 
@@ -148,15 +171,9 @@ class StepBoard(QFrame):
             self.grid.setColumnMinimumWidth(c, 62)
         self.grid.setColumnMinimumWidth(0, 130)
         self.grid.setColumnStretch(len(STEPS) + 1, 1)
-        foot = QHBoxLayout()
-        self.overall = QLabel()
-        self.status = QLabel("Pronto. Use ‘Conferir’ para ver o resultado antes de aplicar.")
+        self.status = QLabel()
         self.status.setWordWrap(True)
-        foot.addWidget(self.overall)
-        foot.addWidget(self.status, 1)
-        self.foot = foot
-        self.grid.addLayout(foot, 99, 0, 1, len(STEPS) + 2)
-        self.overall.setPixmap(pix("pending", 24))
+        self.grid.addWidget(self.status, 99, 0, 1, len(STEPS) + 2)
         self.rows = []
         self.on_row = None  # callback(linha, estado, dica)
 
@@ -186,7 +203,7 @@ class StepBoard(QFrame):
             self.rows.append({"states": ["pending"] * len(STEPS), "icons": icons, "info": info,
                               "widgets": [lbl, *icons, info]})
         self._refresh_general()
-        self.set_overall("pending", "")
+        self.status.setText("")
 
     def set(self, row, step, state, tip=""):
         r = self.rows[row]
@@ -208,8 +225,7 @@ class StepBoard(QFrame):
         for i, ic in enumerate(self.general):
             ic.setPixmap(pix(aggregate([r["states"][i] for r in self.rows]), 22))
 
-    def set_overall(self, state, text):
-        self.overall.setPixmap(pix(state, 24))
+    def set_status(self, text):
         self.status.setText(text)
 
 
@@ -227,23 +243,6 @@ class InPlaceDialog(QDialog):
         root.setSpacing(8)
         root.setContentsMargins(16, 14, 16, 14)
 
-        # cabeçalho
-        head = QHBoxLayout()
-        logo = QLabel()
-        logo.setPixmap(icon("plugin").pixmap(QSize(34, 34)))
-        titles = QVBoxLayout()
-        titles.setSpacing(0)
-        t = QLabel("InPlace Tools")
-        t.setObjectName("title")
-        s = QLabel("Processa direto na camada — sem criar camadas novas no projeto.")
-        s.setObjectName("sub")
-        s.setWordWrap(True)
-        titles.addWidget(t)
-        titles.addWidget(s)
-        head.addWidget(logo)
-        head.addLayout(titles, 1)
-        root.addLayout(head)
-
         # 1. operação
         root.addLayout(self._section(1, "Operação"))
         grid = QGridLayout()
@@ -260,7 +259,6 @@ class InPlaceDialog(QDialog):
             b.setMinimumWidth(96)
             b.setFixedHeight(58)
             b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            b.setToolTip(op.hint)
             self.op_group.addButton(b, i)
             grid.addWidget(b, i // 6, i % 6)
         root.addLayout(grid)
@@ -269,8 +267,10 @@ class InPlaceDialog(QDialog):
         root.addWidget(self.op_hint)
 
         # 2. camadas
-        root.addLayout(self._section(2, "Camadas a modificar",
-                                     "marque várias para usar a mesma máscara"))
+        root.addLayout(self._section(2, "Camadas a modificar"))
+        self.layer_search = search_box()
+        self.layer_search.textChanged.connect(self.apply_layer_search)
+        root.addWidget(self.layer_search)
         self.layers = QListWidget()
         self.layers.setFixedHeight(100)
         self.layers.setIconSize(QSize(16, 16))
@@ -323,9 +323,6 @@ class InPlaceDialog(QDialog):
         self.board.on_row = self._layer_state_changed
         self.run_ids = []
         root.addWidget(self.board)
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
-        root.addWidget(self.progress)
 
         root.addStretch(1)
         # botões
@@ -378,7 +375,7 @@ class InPlaceDialog(QDialog):
             self.layers.item(i).setData(STATE_ROLE, None)
         self.layers.blockSignals(False)
 
-    def _section(self, n, text, hint=""):
+    def _section(self, n, text):
         row = QHBoxLayout()
         num = QLabel(str(n))
         num.setObjectName("num")
@@ -388,10 +385,6 @@ class InPlaceDialog(QDialog):
         lbl.setObjectName("sec")
         row.addWidget(num)
         row.addWidget(lbl)
-        if hint:
-            h = QLabel("· " + hint)
-            h.setObjectName("hint")
-            row.addWidget(h)
         row.addStretch(1)
         return row
 
@@ -440,6 +433,16 @@ class InPlaceDialog(QDialog):
             self.layers.addItem(it)
         self.layers.blockSignals(False)
         self.update_compat()
+        self.apply_layer_search()
+
+    def apply_layer_search(self, *_):
+        q = self.layer_search.text()
+        for i in range(self.layers.count()):
+            it = self.layers.item(i)
+            lyr = QgsProject.instance().mapLayer(it.data(Qt.ItemDataRole.UserRole))
+            # marcadas ficam sempre à vista: nada é processado escondido
+            checked = it.checkState() == Qt.CheckState.Checked
+            it.setHidden(bool(lyr) and not checked and not name_matches(q, lyr.name()))
 
     def update_compat(self):
         if self.op_group.checkedId() < 0:
@@ -459,7 +462,6 @@ class InPlaceDialog(QDialog):
             font = it.font()
             font.setItalic(not ok)
             it.setFont(font)
-            it.setToolTip(why)
         self.layers.blockSignals(False)
         self.layers.viewport().update()
 
@@ -472,24 +474,38 @@ class InPlaceDialog(QDialog):
         while self.form.rowCount():
             self.form.removeRow(0)
         self.param_widgets = {}
+        self.param_search = {}
         for p in op.params:
             w = self._make_widget(p)
             self.param_widgets[p.key] = w
-            self.form.addRow(p.label, w)
+            if p.kind == "layer":
+                box = QWidget()
+                h = QHBoxLayout(box)
+                h.setContentsMargins(0, 0, 0, 0)
+                h.setSpacing(6)
+                f = search_box()
+                f.setFixedWidth(170)
+                f.textChanged.connect(self.update_overlay_lists)
+                self.param_search[p.key] = f
+                h.addWidget(w, 1)
+                h.addWidget(f)
+                self.form.addRow(p.label, box)
+            else:
+                self.form.addRow(p.label, w)
         if not op.params:
             self.form.addRow(QLabel("Sem parâmetros."))
+        self.update_overlay_lists()
         self.refresh_field_lists()
         self.update_compat()
         if hasattr(self, "board"):
             self.board.reset([])
             self._clear_states()
-            self.board.set_overall("pending", "Pronto. Use ‘Conferir’ para ver o resultado antes de aplicar.")
+            self.board.set_status("")
 
     def _make_widget(self, p):
         if p.kind == "layer":
             w = QgsMapLayerComboBox()
             w.setFilters(_filters(p.geoms))
-            w.setExceptedLayerList(self.checked_layers())
             w.layerChanged.connect(self.refresh_field_lists)
             w.layerChanged.connect(self.update_compat)
             return w
@@ -529,10 +545,16 @@ class InPlaceDialog(QDialog):
         return w
 
     def on_layers_changed(self, *_):
-        for w in self.param_widgets.values():
-            if isinstance(w, QgsMapLayerComboBox):
-                w.setExceptedLayerList(self.checked_layers())
+        self.update_overlay_lists()
         self.refresh_field_lists()
+
+    def update_overlay_lists(self, *_):
+        """Some das listas de sobreposição: as camadas marcadas para modificar e as que não batem com a busca."""
+        targets = self.checked_layers()
+        for key, f in self.param_search.items():
+            q = f.text()
+            hidden = targets + [l for l in QgsProject.instance().mapLayers().values() if not name_matches(q, l.name())]
+            self.param_widgets[key].setExceptedLayerList(hidden)
 
     def refresh_field_lists(self, *_):
         for p in self.op.params:
@@ -580,7 +602,8 @@ class InPlaceDialog(QDialog):
     def run(self, apply):
         layers = self.checked_layers()
         if not layers:
-            self.iface.messageBar().pushMessage(TAG, "Marque ao menos uma camada a modificar.", Qgis.MessageLevel.Warning, 4)
+            self.board.reset([])
+            self.board.set_status("Marque ao menos uma camada a modificar.")
             return
         op, vals = self.op, self.values()
         selected_only, save = self.rb_sel.isChecked(), self.cb_save.isChecked()
@@ -592,10 +615,11 @@ class InPlaceDialog(QDialog):
         self.run_ids = [l.id() for l in layers]
         self.board.reset([l.name() for l in layers])
         self.adjustSize()
-        self.board.set_overall("running", f"{op.label}: processando {len(layers)} camada(s)…")
+        self.board.set_status(f"{op.label}: processando…")
         self._busy(True)
         self.feedback = QgsProcessingFeedback()
-        self.feedback.progressChanged.connect(lambda v: (self.progress.setValue(int(v)), QApplication.processEvents()))
+        self.feedback.progressChanged.connect(
+            lambda v: (self.board.set_status(f"{op.label}: processando… {int(v)}%"), QApplication.processEvents()))
         plans = {}
         try:
             # ponytail: roda na thread da interface (o Cancelar funciona entre etapas/progresso); QgsTask se travar em bases enormes
@@ -609,7 +633,6 @@ class InPlaceDialog(QDialog):
                         self.board.set(row, st, "skip")
         finally:
             self._busy(False)
-            self.progress.setValue(0)
         self._finish(layers, plans, apply)
 
     def _step(self, row, step, fn):
@@ -676,23 +699,17 @@ class InPlaceDialog(QDialog):
 
     def _finish(self, layers, plans, apply):
         states = [row["states"] for row in self.board.rows]
-        errors = sum("error" in s for s in states)
-        warns = sum("warn" in s for s in states)
-        n = len(layers)
+        errors = sum("error" in st for st in states)
         if apply:
-            done = sum(s[-1] == "ok" for s in states)
-            text = f"{done} de {n} camada(s) atualizada(s)."
+            done = sum(st[-1] == "ok" for st in states)
+            text = f"{done} de {len(layers)} camada(s) atualizada(s)."
             if done and not self.cb_save.isChecked():
                 text += " Revise e salve no modo de edição."
         else:
-            text = f"Conferência de {n} camada(s) concluída. Nada foi alterado."
+            text = "Conferência concluída. Nada foi alterado."
         if errors:
-            text += f" {errors} com erro (passe o mouse no ícone vermelho)."
-        state = "error" if errors == n else "warn" if errors or (warns and not apply) else "ok"
-        self.board.set_overall(state, text)
-        level = {"ok": Qgis.MessageLevel.Success, "warn": Qgis.MessageLevel.Warning,
-                 "error": Qgis.MessageLevel.Critical}[state]
-        self.iface.messageBar().pushMessage(TAG, text, level, 6)
+            text += f" {errors} com erro."
+        self.board.set_status(text)
 
     def closeEvent(self, e):
         if self.feedback:
