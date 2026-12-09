@@ -22,9 +22,9 @@ Gerar o ZIP a partir do código: `git archive -o inplace_tools.zip HEAD inplace_
 3. **Parâmetros** — só os da operação escolhida; cada camada de máscara/sobreposição tem sua busca.
 4. **Abrangência e segurança** — camada inteira ou só feições selecionadas; backup; salvar na fonte;
    corrigir problemas comuns automaticamente (ligado por padrão).
-5. **Conferir** mostra, sem alterar nada, `antes → depois` por camada e os avisos.
-   **Aplicar na camada original** executa e pede confirmação se houver exclusões, resultado vazio,
-   mudança estrutural ou gravação na fonte.
+5. **Aplicar na camada original** faz tudo sozinho: valida, processa, confere, corrige o que for preciso,
+   faz o backup e aplica. Só pede confirmação se houver exclusões, resultado vazio, mudança estrutural
+   ou gravação na fonte.
 
 O painel de etapas mostra **Validar › Processar › Conferir › Backup › Aplicar**: um ícone geral por etapa
 (linha *Geral*) e um por camada, mais uma linha de status com o percentual durante o processamento.

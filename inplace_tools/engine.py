@@ -188,13 +188,19 @@ def analyze(snap, op, values, overlays, selected_only, chk, autofix, feedback, s
     step("Processar", "running")
     mem = copy_layer(snap, fix_input, selected_only, helper=True)
     fids = [f[HELPER] for f in mem.getFeatures()]
-    vals = {**values, **{k: copy_layer(ov, k in fix_keys) for k, ov in overlays.items()}}
-    out = process(op, vals, mem, feedback)
+    copies = {k: copy_layer(ov, k in fix_keys) for k, ov in overlays.items()}
+    out = process(op, {**values, **copies}, mem, feedback)
     step("Processar", "ok", [f"{len(fids):,} feição(ões) processada(s) por {op.alg}.".replace(",", ".")])
 
     step("Conferir", "running")
     plan = make_plan(snap, op, values, fids, out, selected_only, autofix)
     plan.save = chk.save
+    # as camadas temporárias criadas aqui vão junto com o plano para a thread principal e são liberadas lá
+    # (destruir um objeto Qt fora da thread dele causava falhas intermitentes)
+    plan.keep = [mem, out, *copies.values()]
+    main = QgsApplication.instance().thread()
+    for lyr in plan.keep:
+        lyr.moveToThread(main)
     step("Conferir", "warn" if plan.warnings else "ok", [plan.summary()] + plan.warnings + plan.notes)
     return plan
 
@@ -235,7 +241,6 @@ def process(op, values, mem, feedback):
     out = ctx.takeResultLayer(res["OUTPUT"])
     if not isinstance(out, QgsVectorLayer) or not out.isValid():
         raise InPlaceError("O algoritmo não devolveu um resultado válido.")
-    out.moveToThread(QgsApplication.instance().thread())  # o resultado será usado na thread principal
     return out
 
 
@@ -252,6 +257,7 @@ class Plan:
     swap_uri: str = ""
     save: bool = False
     ready: bool = False            # backup/gravação concluídos: pode aplicar
+    keep: list = field(default_factory=list)  # camadas temporárias mantidas vivas até o fim
     warnings: list = field(default_factory=list)
     notes: list = field(default_factory=list)
 

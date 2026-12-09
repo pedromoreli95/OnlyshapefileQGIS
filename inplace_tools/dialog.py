@@ -314,7 +314,7 @@ class StepBoard(QFrame):
 
     def show_step(self, i):
         if not self.rows:
-            return show_details(self, STEPS[i], "pending", ["Use ‘Conferir’ ou ‘Aplicar’ para começar."])
+            return show_details(self, STEPS[i], "pending", ["Clique em ‘Aplicar na camada original’ para começar."])
         lines = [f"{r['name']}: {STATE_LABEL[r['states'][i]]}" + "".join(f"\n   • {l}" for l in r["lines"][i])
                  for r in self.rows]
         show_details(self, f"Geral · {STEPS[i]}", aggregate([r["states"][i] for r in self.rows]), lines)
@@ -433,21 +433,19 @@ class InPlaceDialog(QDialog):
         btns = QHBoxLayout()
         self.btn_close = QPushButton("Fechar")
         self.btn_cancel = QPushButton("Cancelar")
-        self.btn_check = QPushButton("Conferir")
         self.btn_apply = QPushButton("Aplicar na camada original")
         self.btn_apply.setObjectName("primary")
         self.btn_apply.setToolTip("Os dados da(s) camada(s) marcada(s) serão modificados.")
         self.btn_cancel.hide()
         btns.addWidget(self.btn_close)
         btns.addStretch(1)
-        for b in (self.btn_cancel, self.btn_check, self.btn_apply):
+        for b in (self.btn_cancel, self.btn_apply):
             btns.addWidget(b)
         root.addLayout(btns)
 
         self.btn_close.clicked.connect(self.close)
         self.btn_cancel.clicked.connect(lambda: self.task and self.task.cancel())
-        self.btn_check.clicked.connect(lambda: self.run(apply=False))
-        self.btn_apply.clicked.connect(lambda: self.run(apply=True))
+        self.btn_apply.clicked.connect(self.run)
         self.op_group.idClicked.connect(self.on_op)
         self.layers.itemChanged.connect(self.on_layers_changed)
         QgsProject.instance().layersAdded.connect(self.fill_layers)
@@ -726,7 +724,7 @@ class InPlaceDialog(QDialog):
 
     # ------------------------------------------------------------ execução (segundo plano)
     def _busy(self, busy):
-        for w in (self.btn_check, self.btn_apply, self.btn_close, self.layers, self.param_card):
+        for w in (self.btn_apply, self.btn_close, self.layers, self.param_card):
             w.setEnabled(not busy)
         for b in self.op_group.buttons():
             b.setEnabled(not busy)
@@ -738,7 +736,8 @@ class InPlaceDialog(QDialog):
         for st in STEPS[STEPS.index(step) + 1:]:
             self.board.set(row, st, "skip", ["Não executado por causa do erro anterior."])
 
-    def run(self, apply):
+    def run(self):
+        """Faz tudo sozinho: valida, processa, confere, corrige, faz backup e aplica."""
         layers = self.checked_layers()
         if not layers:
             self.board.reset([])
@@ -755,7 +754,7 @@ class InPlaceDialog(QDialog):
         self.run_ids = [l.id() for l in layers]
         self.board.reset([l.name() for l in layers])
         self.adjustSize()
-        self.ctx = {"layers": layers, "op": op, "apply": apply, "plans": {}, "snaps": {}}
+        self.ctx = {"layers": layers, "op": op, "plans": {}, "snaps": {}}
 
         # thread principal: checagens rápidas e retratos seguros das camadas
         jobs = []
@@ -825,10 +824,10 @@ class InPlaceDialog(QDialog):
                 for st in STEPS:
                     if self.board.rows[row]["states"][STEPS.index(st)] in ("pending", "running"):
                         self.board.set(row, st, "skip", ["Cancelado." if canceled else "Não executado."])
-        if not self.ctx["apply"] or canceled:
+        if canceled:
             for row in plans:
                 for st in ("Backup", "Aplicar"):
-                    self.board.set(row, st, "skip", ["Só conferência: nada foi aplicado."])
+                    self.board.set(row, st, "skip", ["Cancelado."])
             return self._finish()
         self._confirm_and_backup()
 
@@ -899,13 +898,10 @@ class InPlaceDialog(QDialog):
     def _finish(self):
         states = [row["states"] for row in self.board.rows]
         errors = sum("error" in st for st in states)
-        if self.ctx["apply"]:
-            done = sum(st[-1] == "ok" for st in states)
-            text = f"{done} de {len(states)} camada(s) atualizada(s)."
-            if done and not all(p.save for p in self.ctx["plans"].values()):
-                text += " Revise e salve no modo de edição."
-        else:
-            text = "Conferência concluída. Nada foi alterado."
+        done = sum(st[-1] == "ok" for st in states)
+        text = f"{done} de {len(states)} camada(s) atualizada(s)."
+        if done and not all(p.save for p in self.ctx["plans"].values()):
+            text += " Revise e salve no modo de edição."
         if errors:
             text += f" {errors} com erro: clique no ícone vermelho."
         self.board.set_status(text)
