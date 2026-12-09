@@ -8,7 +8,7 @@ from qgis.gui import (QgsCheckableComboBox, QgsDoubleSpinBox, QgsFileWidget, Qgs
                       QgsProjectionSelectionWidget)
 from qgis.PyQt.QtCore import QSize, Qt
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout,
+from qgis.PyQt.QtWidgets import (QApplication, QButtonGroup, QStyledItemDelegate, QCheckBox, QComboBox, QDialog, QFormLayout,
                                  QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                  QListWidgetItem, QMessageBox, QProgressBar, QPushButton, QRadioButton, QSizePolicy,
                                  QSpinBox, QToolButton, QVBoxLayout, QWidget)
@@ -79,6 +79,28 @@ def op_icon(op):
     return alg.icon() if alg else QgsApplication.getThemeIcon("/processingAlgorithm.svg")
 
 
+def aggregate(states):
+    for s in ("error", "running", "warn"):
+        if s in states:
+            return s
+    return ("skip" if states and all(x == "skip" for x in states) else
+            "ok" if states and all(x in ("ok", "skip") for x in states) else "pending")
+
+
+STATE_ROLE = Qt.ItemDataRole.UserRole + 1
+
+
+class StateDelegate(QStyledItemDelegate):
+    """Desenha o ícone de estado da camada à direita do nome, na lista da etapa 2."""
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        state = index.data(STATE_ROLE)
+        if state:
+            r = option.rect
+            painter.drawPixmap(r.right() - 22, r.center().y() - 8, pix(state, 16))
+
+
 def pix(state, size):
     return icon(f"st_{state}").pixmap(QSize(size, size))
 
@@ -136,6 +158,7 @@ class StepBoard(QFrame):
         self.grid.addLayout(foot, 99, 0, 1, len(STEPS) + 2)
         self.overall.setPixmap(pix("pending", 24))
         self.rows = []
+        self.on_row = None  # callback(linha, estado, dica)
 
     def reset(self, names):
         for row in self.rows:
@@ -172,6 +195,9 @@ class StepBoard(QFrame):
         r["icons"][i].setPixmap(pix(state, 15))
         r["icons"][i].setToolTip(tip)
         self._refresh_general()
+        if self.on_row:
+            st = r["states"]
+            self.on_row(row, "ok" if st[-1] == "ok" else aggregate(st), tip)
         QApplication.processEvents()
 
     def info(self, row, text, tip=""):
@@ -180,14 +206,7 @@ class StepBoard(QFrame):
 
     def _refresh_general(self):
         for i, ic in enumerate(self.general):
-            states = [r["states"][i] for r in self.rows]
-            for s in ("error", "running", "warn"):
-                if s in states:
-                    break
-            else:
-                s = ("skip" if states and all(x == "skip" for x in states) else
-                     "ok" if states and all(x in ("ok", "skip") for x in states) else "pending")
-            ic.setPixmap(pix(s, 22))
+            ic.setPixmap(pix(aggregate([r["states"][i] for r in self.rows]), 22))
 
     def set_overall(self, state, text):
         self.overall.setPixmap(pix(state, 24))
@@ -255,6 +274,8 @@ class InPlaceDialog(QDialog):
         self.layers = QListWidget()
         self.layers.setFixedHeight(100)
         self.layers.setIconSize(QSize(16, 16))
+        self.layers.setItemDelegate(StateDelegate(self.layers))
+        self.layer_state = {}  # id da camada -> (estado, dica)
         root.addWidget(self.layers)
 
         # 3. parâmetros
@@ -299,6 +320,8 @@ class InPlaceDialog(QDialog):
 
         # progresso
         self.board = StepBoard()
+        self.board.on_row = self._layer_state_changed
+        self.run_ids = []
         root.addWidget(self.board)
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
@@ -332,6 +355,28 @@ class InPlaceDialog(QDialog):
         self.op_group.button(0).setChecked(True)
         self.fill_layers()
         self.on_op(0)
+
+    def _item(self, layer_id):
+        for i in range(self.layers.count()):
+            if self.layers.item(i).data(Qt.ItemDataRole.UserRole) == layer_id:
+                return self.layers.item(i)
+        return None
+
+    def _layer_state_changed(self, row, state, tip):
+        lid = self.run_ids[row]
+        self.layer_state[lid] = (state, tip)
+        it = self._item(lid)
+        if it:
+            self.layers.blockSignals(True)
+            it.setData(STATE_ROLE, state)
+            self.layers.blockSignals(False)
+
+    def _clear_states(self):
+        self.layer_state = {}
+        self.layers.blockSignals(True)
+        for i in range(self.layers.count()):
+            self.layers.item(i).setData(STATE_ROLE, None)
+        self.layers.blockSignals(False)
 
     def _section(self, n, text, hint=""):
         row = QHBoxLayout()
@@ -390,6 +435,8 @@ class InPlaceDialog(QDialog):
                 .get(lyr.geometryType(), "/mIconGeometryCollectionLayer.svg")))
             it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             it.setCheckState(Qt.CheckState.Checked if lyr.id() in checked else Qt.CheckState.Unchecked)
+            if lyr.id() in self.layer_state:
+                it.setData(STATE_ROLE, self.layer_state[lyr.id()][0])
             self.layers.addItem(it)
         self.layers.blockSignals(False)
         self.update_compat()
@@ -435,6 +482,7 @@ class InPlaceDialog(QDialog):
         self.update_compat()
         if hasattr(self, "board"):
             self.board.reset([])
+            self._clear_states()
             self.board.set_overall("pending", "Pronto. Use ‘Conferir’ para ver o resultado antes de aplicar.")
 
     def _make_widget(self, p):
@@ -540,6 +588,8 @@ class InPlaceDialog(QDialog):
         s.setValue("inplace_tools/backup", self.cb_backup.isChecked())
         s.setValue("inplace_tools/backup_dir", self.backup_dir.filePath())
 
+        self._clear_states()
+        self.run_ids = [l.id() for l in layers]
         self.board.reset([l.name() for l in layers])
         self.adjustSize()
         self.board.set_overall("running", f"{op.label}: processando {len(layers)} camada(s)…")
