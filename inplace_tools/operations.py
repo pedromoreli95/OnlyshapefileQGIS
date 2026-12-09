@@ -90,3 +90,13 @@ OPS = [
 ]
 
 PREDICATES = ("intersecta", "contém", "disjunto", "igual", "toca", "sobrepõe", "está dentro", "cruza")
+
+# Ícones do tema do QGIS para algoritmos que só têm o ícone genérico do Processing
+THEME_ICONS = {
+    "extract": "/algorithms/mAlgorithmSelectLocation.svg",
+    "smooth": "/mActionDigitizeWithCurve.svg",
+    "fix": "/algorithms/mAlgorithmCheckGeometry.svg",
+    "reproject": "/mActionSetProjection.svg",
+    "dedup": "/mActionDuplicateFeature.svg",
+    "split": "/mActionSplitFeatures.svg",
+}

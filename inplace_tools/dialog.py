@@ -14,7 +14,7 @@ from qgis.PyQt.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBo
                                  QSpinBox, QToolButton, QVBoxLayout, QWidget)
 
 from . import engine
-from .operations import OPS, PREDICATES, PG, LN, PT
+from .operations import OPS, PREDICATES, THEME_ICONS, PG, LN, PT
 
 ICONS = Path(__file__).parent / "icons"
 TAG = "InPlace Tools"
@@ -69,6 +69,14 @@ QProgressBar::chunk { background: #6b7280; border-radius: 2px; }
 
 def icon(name):
     return QIcon(str(ICONS / f"{name}.svg"))
+
+
+def op_icon(op):
+    """Ícone nativo do QGIS: o do algoritmo na Caixa de Ferramentas, ou do tema quando ele só tem o genérico."""
+    if op.id in THEME_ICONS:
+        return QgsApplication.getThemeIcon(THEME_ICONS[op.id])
+    alg = QgsApplication.processingRegistry().algorithmById(op.alg)
+    return alg.icon() if alg else QgsApplication.getThemeIcon("/processingAlgorithm.svg")
 
 
 def pix(state, size):
@@ -226,7 +234,7 @@ class InPlaceDialog(QDialog):
             b = QToolButton()
             b.setObjectName("op")
             b.setText(op.label)
-            b.setIcon(icon(op.id))
+            b.setIcon(op_icon(op))
             b.setIconSize(QSize(24, 24))
             b.setCheckable(True)
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
