@@ -21,7 +21,8 @@ class InPlaceTools:
         ctx.triggered.connect(self.open)
         self.iface.addPluginToVectorMenu(MENU, main)
         self.iface.addToolBarIcon(main)
-        self.iface.addCustomActionForLayerType(ctx, "", Qgis.LayerType.Vector, True)
+        for kind in (Qgis.LayerType.Vector, Qgis.LayerType.Raster):
+            self.iface.addCustomActionForLayerType(ctx, "", kind, True)
         self.actions = [main, ctx]
 
     def unload(self):

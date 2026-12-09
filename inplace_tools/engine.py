@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from qgis.core import (Qgis, QgsApplication, QgsDataProvider, QgsFeature, QgsFeatureRequest, QgsField,
+from qgis.core import (Qgis, QgsApplication, QgsCoordinateTransform, QgsDataProvider, QgsRasterLayer, QgsFeature, QgsFeatureRequest, QgsField,
                        QgsFields, QgsGeometry, QgsMemoryProviderUtils, QgsProcessingContext,
                        QgsProcessingFeedback, QgsProject,
                        QgsVectorFileWriter, QgsVectorLayer, QgsVectorLayerFeatureSource, QgsVectorLayerUtils,
@@ -490,6 +490,148 @@ def _apply_swap(layer, plan):
         raise InPlaceError("A nova fonte não confere com o resultado. A fonte original não foi alterada.")
     layer.triggerRepaint()
     return f"Fonte substituída por {dest} (original intacto)."
+
+
+# ---------------------------------------------------------------- raster
+# Raster não tem buffer de edição: o resultado vai para um GeoTIFF novo ao lado do original e a camada
+# passa a apontar para ele (mesmo ID e simbologia). O original fica intacto e serve de backup.
+class RasterSnap:
+    """Dados do raster lidos na thread principal; o arquivo em si é lido pelo GDAL em segundo plano."""
+
+    def __init__(self, layer):
+        dp = layer.dataProvider()
+        self.id, self.name, self.crs = layer.id(), layer.name(), layer.crs()
+        self.path = layer.source()
+        self.extent, self.width, self.height, self.bands = layer.extent(), layer.width(), layer.height(), layer.bandCount()
+        self.nodata = dp.sourceNoDataValue(1) if dp.sourceHasNoDataValue(1) else None
+        self.byte = dp.dataType(1) == Qgis.DataType.Byte
+
+
+def validate_raster(layer, op, values):
+    if not layer or not layer.isValid():
+        raise InPlaceError("Raster indisponível ou fonte inválida.")
+    if not op.raster_alg:
+        raise InPlaceError(f"‘{op.label}’ não se aplica a raster.")
+    if layer.providerType() != "gdal" or not Path(layer.source()).is_file():
+        raise InPlaceError("Só rasters em arquivo local (GeoTIFF etc.) podem ser modificados.")
+    for p in op.params:
+        if p.kind == "layer" and values.get(p.key) is None:
+            raise InPlaceError(f"Escolha: {p.label}.")
+        if p.kind == "crs" and not values[p.key].isValid():
+            raise InPlaceError("SRC de destino inválido.")
+    if op.id == "fillnodata" and layer.bandCount() > 1:
+        raise InPlaceError("‘Preencher vazios’ funciona em rasters de uma banda; este tem "
+                           f"{layer.bandCount()}.")
+    return Check()
+
+
+@dataclass
+class RasterPlan:
+    path: str
+    before: str
+    after: str = ""
+    mode: str = "raster"
+    save: bool = True
+    ready: bool = False
+    warnings: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+    keep: list = field(default_factory=list)
+    risky = True  # troca a fonte: sempre pede confirmação
+
+    def summary(self):
+        return f"{self.before} → {self.after} · nova fonte"
+
+
+def analyze_raster(snap, op, values, overlays, chk, autofix, feedback, step=lambda *a: None):
+    step("Validar", "running")
+    copies = {}
+    for key, ov in overlays.items():
+        n = count_invalid(ov)
+        if n and not autofix:
+            chk.warnings.append(f"{n} geometria(s) inválida(s) em ‘{ov.name()}’: o recorte pode falhar. "
+                                "Ative ‘Corrigir problemas comuns automaticamente’.")
+        elif n:
+            chk.notes.append(f"{n} geometria(s) inválida(s) em ‘{ov.name()}’ corrigida(s) numa cópia.")
+        copies[key] = copy_layer(ov, bool(n) and autofix)
+        ext = QgsCoordinateTransform(copies[key].crs(), snap.crs, QgsProject.instance().transformContext()) \
+            .transformBoundingBox(copies[key].extent())
+        if not ext.intersects(snap.extent):
+            raise InPlaceError(f"‘{ov.name()}’ não cobre este raster: o resultado ficaria vazio.")
+    step("Validar", "warn" if chk.warnings else "ok", chk.warnings + chk.notes or ["Raster pronto para processar."])
+
+    step("Processar", "running")
+    src = Path(snap.path)
+    dest = src.parent / f"{src.stem}_{op.id}_{datetime.now():%Y%m%d_%H%M%S}.tif"
+    params = {"INPUT": snap.path, "OUTPUT": str(dest)}
+    if op.id == "clip":
+        params.update(MASK=copies["OVERLAY"], CROP_TO_CUTLINE=True, KEEP_RESOLUTION=True)
+        if snap.nodata is None:  # sem isso, fora da máscara viraria 0, que parece dado real
+            nodata = 0 if snap.byte else -9999
+            params["NODATA"] = nodata
+            chk.notes.append(f"O raster não tinha valor ‘sem dados’: fora da máscara foi marcado como {nodata}.")
+    elif op.id == "reproject":
+        params.update(TARGET_CRS=values["TARGET_CRS"], RESAMPLING=0)
+    elif op.id == "resample":
+        from .operations import RESAMPLING_GDAL
+        params.update(TARGET_RESOLUTION=values["TARGET_RESOLUTION"], RESAMPLING=RESAMPLING_GDAL[values["RESAMPLING"]])
+    elif op.id == "fillnodata":
+        params.update(BAND=1, DISTANCE=values["DISTANCE"], ITERATIONS=values["ITERATIONS"])
+    alg = QgsApplication.processingRegistry().createAlgorithmById(op.raster_alg)
+    if alg is None:
+        raise InPlaceError(f"Algoritmo {op.raster_alg} não encontrado (provedor GDAL do Processing desativado?).")
+    ctx = QgsProcessingContext()
+    ctx.setTransformContext(QgsProject.instance().transformContext())
+    try:
+        _, ok = alg.run(params, ctx, feedback)
+    except Exception as e:
+        ok = False
+        feedback.reportError(str(e))
+    if feedback.isCanceled() or not ok or not dest.is_file():
+        dest.unlink(missing_ok=True)
+        if feedback.isCanceled():
+            raise InPlaceError("Cancelado.")
+        err = feedback.textLog().strip().splitlines()[-1:]
+        raise InPlaceError(f"O GDAL falhou: {err[0] if err else 'erro desconhecido'}")
+    step("Processar", "ok", [f"Resultado gravado em: {dest}"])
+
+    step("Conferir", "running")
+    out = QgsRasterLayer(str(dest), "conferência", "gdal")
+    if not out.isValid():
+        dest.unlink(missing_ok=True)
+        raise InPlaceError("O GeoTIFF gerado não abre.")
+    plan = RasterPlan(str(dest), before=f"{snap.width}×{snap.height} px", after=f"{out.width()}×{out.height()} px")
+    plan.notes = chk.notes + [f"O original não é alterado e fica como backup: {snap.path}"]
+    plan.warnings = list(chk.warnings)
+    if out.bandCount() != snap.bands:
+        plan.warnings.append(f"Bandas: {snap.bands} → {out.bandCount()}; a simbologia pode precisar de ajuste.")
+    if out.width() * out.height() == 0:
+        plan.warnings.append("O resultado ficou vazio.")
+    plan.keep = list(copies.values())
+    del out  # libera o arquivo antes de a camada passar a usá-lo
+    main = QgsApplication.instance().thread()
+    for lyr in plan.keep:
+        lyr.moveToThread(main)
+    step("Conferir", "warn" if plan.warnings else "ok", [plan.summary()] + plan.warnings + plan.notes)
+    return plan
+
+
+def apply_raster(layer, plan):
+    """Thread principal: aponta a camada para o novo arquivo (mesmo ID, simbologia mantida)."""
+    old, renderer = layer.source(), layer.renderer().clone() if layer.renderer() else None
+    bands = layer.bandCount()
+    layer.setDataSource(plan.path, layer.name(), "gdal", QgsDataProvider.ProviderOptions())
+    if not layer.isValid():
+        layer.setDataSource(old, layer.name(), "gdal", QgsDataProvider.ProviderOptions())
+        raise InPlaceError("O novo raster não abriu; a camada voltou para o arquivo original.")
+    if renderer and layer.bandCount() == bands and type(layer.renderer()) is not type(renderer):
+        layer.setRenderer(renderer)  # garante a simbologia anterior
+    layer.triggerRepaint()
+    return f"Camada aponta para {plan.path}. Original intacto em {old}."
+
+
+def discard_raster(plan):
+    """Apaga o resultado quando o usuário cancela a aplicação."""
+    Path(plan.path).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- tarefa em segundo plano

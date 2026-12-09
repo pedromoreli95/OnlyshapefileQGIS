@@ -222,6 +222,68 @@ except engine.InPlaceError as e:
 assert len(chk.warnings) == 2, chk.warnings  # sem correção: avisa sobre a camada e a máscara
 print("ok  correção automática de geometrias inválidas (máscara original intacta)")
 
+# --- RASTER: o resultado vai para um GeoTIFF novo; a camada aponta para ele (mesmo ID e simbologia)
+import numpy as np  # noqa: E402
+from osgeo import gdal, osr  # noqa: E402
+from qgis.core import QgsRasterLayer, QgsSingleBandGrayRenderer  # noqa: E402
+gdal.UseExceptions()
+
+
+def make_tif(path, bands=1, nodata_hole=False):
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), 100, 80, bands, gdal.GDT_Float32)
+    ds.SetGeoTransform((0, 1, 0, 80, 0, -1))
+    srs = osr.SpatialReference(); srs.ImportFromEPSG(31983); ds.SetProjection(srs.ExportToWkt())
+    for b in range(1, bands + 1):
+        arr = np.arange(8000, dtype="float32").reshape(80, 100)
+        if nodata_hole:
+            arr[30:40, 30:40] = -1
+            ds.GetRasterBand(b).SetNoDataValue(-1)
+        ds.GetRasterBand(b).WriteArray(arr)
+    ds = None
+    return QgsRasterLayer(str(path), path.stem, "gdal")
+
+
+def run_raster(lyr, op_id, values=None):
+    op, values = OP[op_id], values or {}
+    chk = engine.validate_raster(lyr, op, values)
+    overlays = {p.key: engine.Snap(values[p.key]) for p in op.params if p.kind == "layer"}
+    plan = engine.analyze_raster(engine.RasterSnap(lyr), op, values, overlays, chk, True, QgsProcessingFeedback())
+    return plan, engine.apply_raster(lyr, plan)
+
+
+dem = make_tif(TMP / "dem.tif"); P.addMapLayer(dem)
+dem.setRenderer(QgsSingleBandGrayRenderer(dem.dataProvider(), 1))
+rid, nl = dem.id(), len(P.mapLayers())
+tri = mem("Polygon", ["POLYGON((10 10,60 10,10 60,10 10))"], "triangulo"); P.addMapLayer(tri)
+plan, msg = run_raster(dem, "clip", {"OVERLAY": tri})
+assert dem.id() == rid and len(P.mapLayers()) == nl + 1 and dem.width() == 50 and dem.height() == 50, (dem.width(), dem.height())
+assert isinstance(dem.renderer(), QgsSingleBandGrayRenderer), "simbologia perdida"
+assert dem.dataProvider().sourceNoDataValue(1) == -9999 and any("sem dados" in n for n in plan.notes)
+assert (TMP / "dem.tif").exists() and dem.source() != str(TMP / "dem.tif"), "original deveria ficar intacto"
+print("ok  raster: recortar por máscara (mesmo ID, simbologia, nodata definido, original intacto)")
+
+dem2 = make_tif(TMP / "dem2.tif"); P.addMapLayer(dem2)
+run_raster(dem2, "reproject", {"TARGET_CRS": QgsCoordinateReferenceSystem("EPSG:4326")})
+assert dem2.crs().authid() == "EPSG:4326" and dem2.isValid()
+run_raster(dem2, "resample", {"TARGET_RESOLUTION": 0.00002, "RESAMPLING": 1})
+assert dem2.isValid() and abs(dem2.rasterUnitsPerPixelX() - 0.00002) < 1e-9, dem2.rasterUnitsPerPixelX()
+hole = make_tif(TMP / "hole.tif", nodata_hole=True); P.addMapLayer(hole)
+run_raster(hole, "fillnodata", {"DISTANCE": 10, "ITERATIONS": 0})
+arr = gdal.Open(hole.source()).ReadAsArray()
+assert (arr[30:40, 30:40] != -1).all(), "buraco não preenchido"
+print("ok  raster: reprojetar, reamostrar, preencher vazios")
+
+longe = mem("Polygon", ["POLYGON((500 500,600 500,600 600,500 500))"], "longe"); P.addMapLayer(longe)
+rgb = make_tif(TMP / "rgb.tif", bands=3); P.addMapLayer(rgb)
+for lyr, op_id, vals, txt in ((dem2, "clip", {"OVERLAY": longe}, "não cobre"),
+                              (rgb, "fillnodata", {"DISTANCE": 10, "ITERATIONS": 0}, "uma banda"),
+                              (dem2, "dissolve", {}, "não se aplica")):
+    try:
+        run_raster(lyr, op_id, vals); raise SystemExit(f"deveria recusar: {txt}")
+    except engine.InPlaceError as e:
+        assert txt in str(e), e
+print("ok  raster: recusas (máscara fora, multibanda, operação só vetorial)")
+
 # --- busca de camadas por nome exato ou parecido
 from inplace_tools.dialog import name_matches  # noqa: E402
 assert name_matches("", "Qualquer")

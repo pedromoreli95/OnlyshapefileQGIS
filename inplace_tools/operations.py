@@ -29,6 +29,7 @@ class Op:
     params: list = field(default_factory=list)
     may_delete: bool = False   # feições sem resultado são excluídas (senão: mantidas e avisadas)
     whole_layer: bool = False  # não aceita "somente selecionadas"
+    raster_alg: str = ""       # algoritmo GDAL equivalente para camadas raster ("" = só vetor)
 
 
 def overlay(key="OVERLAY", label="Camada de sobreposição", geoms=ALL):
@@ -38,7 +39,8 @@ def overlay(key="OVERLAY", label="Camada de sobreposição", geoms=ALL):
 OPS = [
     Op("clip", "Recortar", "native:clip",
        "Mantém só as partes das feições dentro da máscara.",
-       params=[overlay(label="Camada de recorte", geoms=(PG,))], may_delete=True),
+       params=[overlay(label="Camada de recorte", geoms=(PG,))], may_delete=True,
+       raster_alg="gdal:cliprasterbymasklayer"),
     Op("difference", "Diferença", "native:difference",
        "Remove das feições as partes que coincidem com a sobreposição.",
        params=[overlay()], may_delete=True),
@@ -81,13 +83,26 @@ OPS = [
        params=[Param("enum", "METHOD", "Método", 1, choices=("Linework", "Estrutura"))]),
     Op("reproject", "Reprojetar", "native:reprojectlayer",
        "Transforma as coordenadas para outro SRC (altera a fonte de dados).",
-       params=[Param("crs", "TARGET_CRS", "SRC de destino")], whole_layer=True),
+       params=[Param("crs", "TARGET_CRS", "SRC de destino")], whole_layer=True,
+       raster_alg="gdal:warpreproject"),
     Op("dedup", "Duplicadas", "native:deleteduplicategeometries",
        "Exclui feições com geometria idêntica a outra (mantém a primeira).", may_delete=True),
     Op("split", "Dividir", "native:splitwithlines",
        "Divide as feições usando linhas de corte.", geoms=(LN, PG),
        params=[overlay("LINES", "Linhas de corte", geoms=(LN,))]),
+    # só raster
+    Op("fillnodata", "Preencher", "", "Preenche pixels sem dados interpolando os vizinhos (raster).",
+       geoms=(), whole_layer=True, raster_alg="gdal:fillnodata",
+       params=[Param("int", "DISTANCE", "Distância máx. (pixels)", 10, vmin=1, vmax=10000),
+               Param("int", "ITERATIONS", "Suavizações", 0, vmax=100)]),
+    Op("resample", "Reamostrar", "", "Muda o tamanho do pixel do raster.",
+       geoms=(), whole_layer=True, raster_alg="gdal:warpreproject",
+       params=[Param("double", "TARGET_RESOLUTION", "Tamanho do pixel (unid. do SRC)", 10.0, vmin=1e-9),
+               Param("enum", "RESAMPLING", "Método", 1,
+                     choices=("Vizinho mais próximo", "Bilinear", "Cúbica", "Média", "Moda"))]),
 ]
+
+RESAMPLING_GDAL = (0, 1, 2, 5, 6)  # índices do gdal:warpreproject para as escolhas acima
 
 PREDICATES = ("intersecta", "contém", "disjunto", "igual", "toca", "sobrepõe", "está dentro", "cruza")
 
@@ -99,4 +114,6 @@ THEME_ICONS = {
     "reproject": "/mActionSetProjection.svg",
     "dedup": "/mActionDuplicateFeature.svg",
     "split": "/mActionSplitFeatures.svg",
+    "fillnodata": "/algorithms/mAlgorithmFillNoData.svg",
+    "resample": "/mIconRaster.svg",
 }

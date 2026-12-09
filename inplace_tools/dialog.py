@@ -5,8 +5,8 @@ import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsRenderContext, QgsSettings,
-                       QgsSymbolLayerUtils, QgsVectorLayer)
+from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsRasterLayer, QgsRenderContext,
+                       QgsSettings, QgsSymbolLayerUtils, QgsVectorLayer)
 from qgis.gui import (QgsCheckableComboBox, QgsDoubleSpinBox, QgsFileWidget, QgsFilterLineEdit, QgsMapLayerComboBox,
                       QgsProjectionSelectionWidget)
 from qgis.PyQt.QtCore import QEvent, QSize, Qt, pyqtSignal
@@ -129,6 +129,8 @@ def pix(state, size):
 
 def layer_icon(lyr):
     """Símbolo da camada (cores atuais da simbologia), como no painel de camadas; genérico se não houver."""
+    if isinstance(lyr, QgsRasterLayer):
+        return QgsApplication.getThemeIcon("/mIconRasterLayer.svg")
     r = lyr.renderer()
     symbols = r.symbols(QgsRenderContext()) if r else []
     if symbols:
@@ -136,6 +138,11 @@ def layer_icon(lyr):
     return QgsApplication.getThemeIcon({PT: "/mIconPointLayer.svg", LN: "/mIconLineLayer.svg",
                                         PG: "/mIconPolygonLayer.svg"}.get(lyr.geometryType(),
                                                                           "/mIconGeometryCollectionLayer.svg"))
+
+
+def is_target(lyr):
+    """Camadas que o plugin pode modificar: vetoriais com geometria e rasters."""
+    return isinstance(lyr, QgsRasterLayer) or (isinstance(lyr, QgsVectorLayer) and lyr.isSpatial())
 
 
 def _filters(geoms):
@@ -212,6 +219,7 @@ class StepBoard(QFrame):
     def __init__(self):
         super().__init__()
         self.setObjectName("card")
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)  # nunca maior que o conteúdo
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(12, 10, 12, 10)
         self.grid.setHorizontalSpacing(6)
@@ -249,7 +257,8 @@ class StepBoard(QFrame):
         self.on_row = None  # callback(linha, estado)
 
     def reset(self, names):
-        for row in self.rows:
+        for r, row in enumerate(self.rows, start=1):
+            self.grid.setRowMinimumHeight(r, 0)
             for w in row["widgets"]:
                 self.grid.removeWidget(w)
                 w.hide()
@@ -276,7 +285,9 @@ class StepBoard(QFrame):
             self.rows.append({"name": name, "states": ["pending"] * len(STEPS), "lines": [[] for _ in STEPS],
                               "icons": icons, "info": info, "widgets": [lbl, *icons, info]})
         self._refresh_general()
-        self.status.setText("")
+        self.set_status("")
+        self.grid.invalidate()
+        self.updateGeometry()  # avisa a janela que o painel mudou de altura
 
     def set(self, row, step, state, lines=None):
         r = self.rows[row]
@@ -300,6 +311,8 @@ class StepBoard(QFrame):
 
     def set_status(self, text):
         self.status.setText(text)
+        self.status.setVisible(bool(text))
+        self.updateGeometry()
 
     # --- pop-ups
     def show_cell(self, row, i):
@@ -329,7 +342,7 @@ class InPlaceDialog(QDialog):
         self.setWindowTitle("InPlace Tools")
         self.setWindowIcon(icon("plugin"))
         self.setStyleSheet(QSS)
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(680)
         root = QVBoxLayout(self)
         root.setSpacing(8)
         root.setContentsMargins(16, 14, 16, 14)
@@ -347,11 +360,13 @@ class InPlaceDialog(QDialog):
             b.setIconSize(QSize(24, 24))
             b.setCheckable(True)
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            b.setMinimumWidth(96)
+            b.setMinimumWidth(86)
             b.setFixedHeight(58)
-            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)  # colunas iguais
             self.op_group.addButton(b, i)
-            grid.addWidget(b, i // 6, i % 6)
+            grid.addWidget(b, i // 7, i % 7)
+        for c in range(7):
+            grid.setColumnStretch(c, 1)
         root.addLayout(grid)
         self.op_hint = QLabel()
         self.op_hint.setObjectName("hint")
@@ -472,7 +487,7 @@ class InPlaceDialog(QDialog):
 
     def _on_layer_changed(self, *_):
         lyr = self.sender()
-        it = self._item(lyr.id()) if isinstance(lyr, QgsVectorLayer) else None
+        it = self._item(lyr.id()) if isinstance(lyr, (QgsVectorLayer, QgsRasterLayer)) else None
         if it:
             self.layers.blockSignals(True)
             it.setIcon(layer_icon(lyr))
@@ -519,9 +534,9 @@ class InPlaceDialog(QDialog):
 
     def preselect(self):
         """Marca as camadas selecionadas no painel (ou a ativa)."""
-        chosen = {l.id() for l in self.iface.layerTreeView().selectedLayers() if isinstance(l, QgsVectorLayer)}
+        chosen = {l.id() for l in self.iface.layerTreeView().selectedLayers() if is_target(l)}
         active = self.iface.activeLayer()
-        if not chosen and isinstance(active, QgsVectorLayer):
+        if not chosen and is_target(active):
             chosen = {active.id()}
         self.fill_layers(checked=chosen)
 
@@ -533,7 +548,7 @@ class InPlaceDialog(QDialog):
         root = QgsProject.instance().layerTreeRoot()
         for node in root.findLayers():  # ordem do painel
             lyr = node.layer()
-            if not isinstance(lyr, QgsVectorLayer) or not lyr.isSpatial():
+            if not is_target(lyr):
                 continue
             it = QListWidgetItem(lyr.name())
             it.setData(Qt.ItemDataRole.UserRole, lyr.id())
@@ -573,10 +588,13 @@ class InPlaceDialog(QDialog):
         for i in range(self.layers.count()):
             it = self.layers.item(i)
             lyr = QgsProject.instance().mapLayer(it.data(Qt.ItemDataRole.UserRole))
-            ok = lyr and lyr.geometryType() in self.op.geoms and lyr.id() not in excluded
+            raster = isinstance(lyr, QgsRasterLayer)
+            fits = bool(self.op.raster_alg) if raster else bool(lyr) and lyr.geometryType() in self.op.geoms
+            ok = fits and lyr.id() not in excluded
             flags = it.flags()
             it.setFlags(flags | Qt.ItemFlag.ItemIsEnabled if ok else flags & ~Qt.ItemFlag.ItemIsEnabled)
             why = "" if ok else ("camada de sobreposição" if lyr and lyr.id() in excluded
+                                 else "não se aplica a raster" if raster
                                  else f"não se aplica a {GEOM_NAME.get(lyr.geometryType(), 'esta geometria')}" if lyr else "")
             it.setText(lyr.name() + (f"   — {why}" if why else "") if lyr else it.text())
             font = it.font()
@@ -620,6 +638,7 @@ class InPlaceDialog(QDialog):
         if hasattr(self, "board"):
             self.board.reset([])
             self._clear_states()
+            self.adjustSize()
             self.board.set_status("")
 
     def _make_widget(self, p):
@@ -682,7 +701,7 @@ class InPlaceDialog(QDialog):
         for p in self.op.params:
             w = self.param_widgets.get(p.key)
             if p.kind == "fields":
-                lyrs = self.checked_layers()
+                lyrs = [l for l in self.checked_layers() if isinstance(l, QgsVectorLayer)]
                 names = [n for n in lyrs[0].fields().names() if all(l.fields().indexOf(n) >= 0 for l in lyrs[1:])] if lyrs else []
             elif p.kind == "overlay_fields":
                 ov = next((x.currentLayer() for x in self.param_widgets.values() if isinstance(x, QgsMapLayerComboBox)), None)
@@ -760,12 +779,14 @@ class InPlaceDialog(QDialog):
         jobs = []
         overlays = {p.key: engine.Snap(vals[p.key]) for p in op.params if p.kind == "layer" and vals.get(p.key)}
         for row, lyr in enumerate(layers):
+            raster = isinstance(lyr, QgsRasterLayer)
             try:
-                chk = engine.validate(lyr, op, vals, selected_only, save, autofix)
+                chk = engine.validate_raster(lyr, op, vals) if raster else \
+                    engine.validate(lyr, op, vals, selected_only, save, autofix)
             except engine.InPlaceError as e:
                 self._fail(row, "Validar", str(e))
                 continue
-            snap = engine.Snap(lyr)
+            snap = engine.RasterSnap(lyr) if raster else engine.Snap(lyr)
             self.ctx["snaps"][row] = snap
             jobs.append((row, snap, chk))
 
@@ -779,8 +800,12 @@ class InPlaceDialog(QDialog):
                     cur[0] = name
                     task.stepped.emit(row, name, state, lines)
                 try:
-                    self.ctx["plans"][row] = engine.analyze(snap, op, vals, overlays, selected_only, chk, autofix,
-                                                            task.feedback, step)
+                    if isinstance(snap, engine.RasterSnap):
+                        plan = engine.analyze_raster(snap, op, vals, overlays, chk, autofix, task.feedback, step)
+                    else:
+                        plan = engine.analyze(snap, op, vals, overlays, selected_only, chk, autofix,
+                                              task.feedback, step)
+                    self.ctx["plans"][row] = plan
                 except Exception as e:
                     msg = str(e) if isinstance(e, engine.InPlaceError) else f"Erro inesperado: {e}"
                     if not isinstance(e, engine.InPlaceError):
@@ -828,6 +853,7 @@ class InPlaceDialog(QDialog):
             for row in plans:
                 for st in ("Backup", "Aplicar"):
                     self.board.set(row, st, "skip", ["Cancelado."])
+            self._discard_rasters()
             return self._finish()
         self._confirm_and_backup()
 
@@ -845,6 +871,7 @@ class InPlaceDialog(QDialog):
                 for r in plans:
                     self.board.set(r, "Backup", "skip", ["Cancelado por você."])
                     self.board.set(r, "Aplicar", "skip", ["Cancelado por você."])
+                self._discard_rasters()
                 return self._finish()
         do_backup, folder = self.cb_backup.isChecked(), self.backup_dir.filePath()
         jobs = [(r, self.ctx["snaps"][r], p) for r, p in plans.items()]
@@ -855,7 +882,10 @@ class InPlaceDialog(QDialog):
                     break
                 cur = "Backup"
                 try:
-                    if do_backup:
+                    if plan.mode == "raster":
+                        task.stepped.emit(row, "Backup", "ok", [f"O raster original não é alterado e fica como "
+                                                                f"backup: {snap.path}"])
+                    elif do_backup:
                         task.stepped.emit(row, "Backup", "running", None)
                         path = engine.backup(snap, folder)
                         task.stepped.emit(row, "Backup", "ok", [f"Backup salvo em: {path}"])
@@ -881,19 +911,28 @@ class InPlaceDialog(QDialog):
             if not plan.ready:
                 if self.board.rows[row]["states"][-1] in ("pending", "running"):
                     self.board.set(row, "Aplicar", "skip", ["Cancelado."])
+                if plan.mode == "raster":
+                    engine.discard_raster(plan)
                 continue
             lyr = QgsProject.instance().mapLayer(layers[row].id())
             try:
                 if lyr is None:
                     raise engine.InPlaceError("A camada foi removida do projeto durante o processamento.")
                 self.board.set(row, "Aplicar", "running")
-                msg = engine.apply(lyr, plan, op.label)
+                msg = engine.apply_raster(lyr, plan) if plan.mode == "raster" else engine.apply(lyr, plan, op.label)
                 self.board.set(row, "Aplicar", "ok", [msg])
             except Exception as e:
                 if not isinstance(e, engine.InPlaceError):
                     QgsMessageLog.logMessage(traceback.format_exc(), TAG, Qgis.MessageLevel.Critical)
                 self._fail(row, "Aplicar", str(e))
+                if plan.mode == "raster":
+                    engine.discard_raster(plan)
         self._finish()
+
+    def _discard_rasters(self):
+        for plan in self.ctx["plans"].values():
+            if plan.mode == "raster":
+                engine.discard_raster(plan)
 
     def _finish(self):
         states = [row["states"] for row in self.board.rows]

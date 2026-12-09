@@ -62,6 +62,19 @@ Desligando a opção, esses casos viram avisos (amarelo) ou erro com a explicaç
 | Remover duplicadas | `native:deleteduplicategeometries` | todas |
 | Dividir com linhas | `native:splitwithlines` | linhas, polígonos |
 
+### Raster
+| Operação | Algoritmo | Observação |
+|---|---|---|
+| Recortar pela máscara | `gdal:cliprasterbymasklayer` | a mesma máscara pode recortar vetores e rasters juntos |
+| Reprojetar | `gdal:warpreproject` | SRC de destino |
+| Reamostrar | `gdal:warpreproject` | nova resolução + método |
+| Preencher vazios | `gdal:fillnodata` | só raster de uma banda |
+
+O raster original **não é alterado**: o resultado é um GeoTIFF novo ao lado dele
+(`<nome>_<operação>_<data>.tif`) e a camada passa a apontar para ele com o **mesmo ID e a mesma
+simbologia** — o arquivo original serve de backup. Se o raster não tem NODATA, o recorte define um
+(0 ou -9999) para a área fora da máscara não virar valor real; máscara que não cobre o raster é recusada.
+
 ## Como funciona
 - O algoritmo roda numa **cópia em memória**, nunca registrada no projeto, levando o `fid` original num
   campo auxiliar. O resultado volta para a camada como alteração/exclusão/inclusão de feições
@@ -79,6 +92,7 @@ Desligando a opção, esses casos viram avisos (amarelo) ou erro com a explicaç
   elas são processadas e contadas nos avisos.
 
 ## Limitações conhecidas
+- Raster: só arquivos locais lidos pelo GDAL (WMS, PostGIS raster etc. são recusados).
 - Mudança estrutural só em OGR (arquivo) e memória; em PostGIS é recusada com aviso.
 - Reprojetar e mudanças de tipo de geometria exigem camada inteira e fora do modo de edição.
 - Em camada de parte única, resultados multipartes viram várias feições (há aviso).
