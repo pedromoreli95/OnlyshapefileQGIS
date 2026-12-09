@@ -5,13 +5,12 @@ import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProcessingFeedback, QgsProject,
-                       QgsSettings, QgsVectorLayer)
+from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsSettings, QgsVectorLayer
 from qgis.gui import (QgsCheckableComboBox, QgsDoubleSpinBox, QgsFileWidget, QgsFilterLineEdit, QgsMapLayerComboBox,
                       QgsProjectionSelectionWidget)
-from qgis.PyQt.QtCore import QSize, Qt
+from qgis.PyQt.QtCore import QEvent, QSize, Qt, pyqtSignal
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import (QApplication, QButtonGroup, QStyledItemDelegate, QCheckBox, QComboBox, QDialog, QFormLayout,
+from qgis.PyQt.QtWidgets import (QButtonGroup, QStyledItemDelegate, QCheckBox, QComboBox, QDialog, QFormLayout,
                                  QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                  QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QSizePolicy,
                                  QSpinBox, QToolButton, QVBoxLayout, QWidget)
@@ -64,8 +63,7 @@ QPushButton#primary:hover { background: #d9dce0; }
 QPushButton:disabled { background: #f5f6f7; border-color: #e5e7eb; }
 QToolButton { background: #ffffff; border: 1px solid #d4d7dc; border-radius: 6px; min-height: 24px; min-width: 24px; }
 QToolButton:hover { background: #f3f4f6; }
-QProgressBar { border: none; background: #eceef0; border-radius: 2px; max-height: 4px; }
-QProgressBar::chunk { background: #6b7280; border-radius: 2px; }
+QMessageBox { background: #ffffff; }
 """.replace("@ICONS@", ICONS.as_posix())
 
 
@@ -140,8 +138,64 @@ def _filters(geoms):
     return out
 
 
+STATE_LABEL = {"ok": "Concluído", "warn": "Atenção", "error": "Erro", "skip": "Não executado",
+               "pending": "Aguardando", "running": "Em andamento"}
+VCENTER = Qt.AlignmentFlag.AlignVCenter
+
+
+class ClickLabel(QLabel):
+    clicked = pyqtSignal()
+
+    def __init__(self, text="", align=Qt.AlignmentFlag.AlignCenter):
+        super().__init__(text)
+        self.setAlignment(align)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, e):
+        self.clicked.emit()
+        super().mouseReleaseEvent(e)
+
+
+def details_dialog(parent, title, state, lines):
+    d = QDialog(parent)
+    d.setWindowTitle(title)
+    v = QVBoxLayout(d)
+    v.setContentsMargins(16, 14, 16, 14)
+    v.setSpacing(10)
+    head = QHBoxLayout()
+    head.setSpacing(10)
+    ic = QLabel()
+    ic.setPixmap(pix(state, 28))
+    t = QLabel(f"<b>{title}</b><br>{STATE_LABEL[state]}")
+    t.setAlignment(Qt.AlignmentFlag.AlignLeft | VCENTER)
+    head.addWidget(ic, 0, VCENTER)
+    head.addWidget(t, 1)
+    v.addLayout(head)
+    card = QFrame()
+    card.setObjectName("card")
+    c = QVBoxLayout(card)
+    c.setContentsMargins(12, 10, 12, 10)
+    body = QLabel("\n\n".join(lines) if lines else "Sem detalhes.")
+    body.setWordWrap(True)
+    body.setFixedWidth(400)  # largura fixa: a altura do texto quebrado sai certa
+    body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    c.addWidget(body)
+    v.addWidget(card)
+    body.ensurePolished()  # aplica a fonte do estilo antes de medir o texto
+    body.setMinimumHeight(body.heightForWidth(400))
+    v.setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
+    ok = QPushButton("OK")
+    ok.clicked.connect(d.accept)
+    v.addWidget(ok, 0, Qt.AlignmentFlag.AlignRight)
+    return d
+
+
+def show_details(parent, title, state, lines):
+    details_dialog(parent, title, state, lines).exec()
+
+
 class StepBoard(QFrame):
-    """Grade compacta: linha ‘Geral’ (um ícone por etapa) + uma linha por camada."""
+    """Grade compacta: linha ‘Geral’ (um ícone por etapa) + uma linha por camada. Todo ícone é clicável."""
 
     def __init__(self):
         super().__init__()
@@ -149,33 +203,38 @@ class StepBoard(QFrame):
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(12, 10, 12, 10)
         self.grid.setHorizontalSpacing(6)
-        self.grid.setVerticalSpacing(3)
+        self.grid.setVerticalSpacing(2)
         self.general = []
         for c, name in enumerate(STEPS, start=1):
             box = QVBoxLayout()
             box.setSpacing(1)
-            ic = QLabel()
+            ic = ClickLabel()
+            ic.setFixedHeight(26)
             ic.setPixmap(pix("pending", 22))
-            ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ic.setToolTip("Clique para ver os detalhes")
+            ic.clicked.connect(lambda i=c - 1: self.show_step(i))
             tx = QLabel(name)
             tx.setObjectName("hint")
-            tx.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            tx.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
             box.addWidget(ic)
             box.addWidget(tx)
             self.grid.addLayout(box, 0, c)
             self.general.append(ic)
         geral = QLabel("Geral")
         geral.setObjectName("sec")
+        geral.setAlignment(Qt.AlignmentFlag.AlignLeft | VCENTER)
         self.grid.addWidget(geral, 0, 0)
         for c in range(1, len(STEPS) + 1):
-            self.grid.setColumnMinimumWidth(c, 62)
-        self.grid.setColumnMinimumWidth(0, 130)
+            self.grid.setColumnMinimumWidth(c, 58)
+        self.grid.setColumnMinimumWidth(0, 120)
+        self.grid.setColumnMinimumWidth(len(STEPS) + 1, 130)
         self.grid.setColumnStretch(len(STEPS) + 1, 1)
         self.status = QLabel()
         self.status.setWordWrap(True)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignLeft | VCENTER)
         self.grid.addWidget(self.status, 99, 0, 1, len(STEPS) + 2)
         self.rows = []
-        self.on_row = None  # callback(linha, estado, dica)
+        self.on_row = None  # callback(linha, estado)
 
     def reset(self, names):
         for row in self.rows:
@@ -185,41 +244,43 @@ class StepBoard(QFrame):
                 w.deleteLater()
         self.rows = []
         for r, name in enumerate(names, start=1):
-            lbl = QLabel(name)
-            lbl.setMaximumWidth(140)
+            lbl = ClickLabel(align=Qt.AlignmentFlag.AlignLeft | VCENTER)
+            lbl.setText(lbl.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 118))
             lbl.setToolTip(name)
-            lbl.setText(lbl.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, 130))
+            lbl.clicked.connect(lambda i=r - 1: self.show_layer(i))
             self.grid.addWidget(lbl, r, 0)
+            self.grid.setRowMinimumHeight(r, 22)
             icons = []
             for c in range(len(STEPS)):
-                ic = QLabel()
+                ic = ClickLabel()
                 ic.setPixmap(pix("pending", 15))
-                ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                ic.clicked.connect(lambda i=r - 1, j=c: self.show_cell(i, j))
                 self.grid.addWidget(ic, r, c + 1)
                 icons.append(ic)
-            info = QLabel("")
+            info = ClickLabel(align=Qt.AlignmentFlag.AlignLeft | VCENTER)
             info.setObjectName("hint")
+            info.clicked.connect(lambda i=r - 1: self.show_layer(i))
             self.grid.addWidget(info, r, len(STEPS) + 1)
-            self.rows.append({"states": ["pending"] * len(STEPS), "icons": icons, "info": info,
-                              "widgets": [lbl, *icons, info]})
+            self.rows.append({"name": name, "states": ["pending"] * len(STEPS), "lines": [[] for _ in STEPS],
+                              "icons": icons, "info": info, "widgets": [lbl, *icons, info]})
         self._refresh_general()
         self.status.setText("")
 
-    def set(self, row, step, state, tip=""):
+    def set(self, row, step, state, lines=None):
         r = self.rows[row]
         i = STEPS.index(step)
         r["states"][i] = state
+        if lines is not None or state != "running":
+            r["lines"][i] = list(lines or [])
         r["icons"][i].setPixmap(pix(state, 15))
-        r["icons"][i].setToolTip(tip)
+        r["icons"][i].setToolTip(STATE_LABEL[state] + " · clique para ver os detalhes")
         self._refresh_general()
         if self.on_row:
             st = r["states"]
-            self.on_row(row, "ok" if st[-1] == "ok" else aggregate(st), tip)
-        QApplication.processEvents()
+            self.on_row(row, "ok" if st[-1] == "ok" else aggregate(st))
 
-    def info(self, row, text, tip=""):
+    def info(self, row, text):
         self.rows[row]["info"].setText(text)
-        self.rows[row]["info"].setToolTip(tip)
 
     def _refresh_general(self):
         for i, ic in enumerate(self.general):
@@ -228,12 +289,30 @@ class StepBoard(QFrame):
     def set_status(self, text):
         self.status.setText(text)
 
+    # --- pop-ups
+    def show_cell(self, row, i):
+        r = self.rows[row]
+        show_details(self, f"{r['name']} · {STEPS[i]}", r["states"][i], r["lines"][i])
+
+    def show_layer(self, row):
+        r = self.rows[row]
+        lines = [f"{STEPS[i]}: {STATE_LABEL[st]}" + "".join(f"\n   • {l}" for l in r["lines"][i])
+                 for i, st in enumerate(r["states"])]
+        show_details(self, r["name"], aggregate(r["states"]) if r["states"][-1] != "ok" else "ok", lines)
+
+    def show_step(self, i):
+        if not self.rows:
+            return show_details(self, STEPS[i], "pending", ["Use ‘Conferir’ ou ‘Aplicar’ para começar."])
+        lines = [f"{r['name']}: {STATE_LABEL[r['states'][i]]}" + "".join(f"\n   • {l}" for l in r["lines"][i])
+                 for r in self.rows]
+        show_details(self, f"Geral · {STEPS[i]}", aggregate([r["states"][i] for r in self.rows]), lines)
+
 
 class InPlaceDialog(QDialog):
     def __init__(self, iface, parent=None):
         super().__init__(parent)
         self.iface = iface
-        self.feedback = None
+        self.task = None
         self.param_widgets = {}
         self.setWindowTitle("InPlace Tools")
         self.setWindowIcon(icon("plugin"))
@@ -268,13 +347,20 @@ class InPlaceDialog(QDialog):
 
         # 2. camadas
         root.addLayout(self._section(2, "Camadas a modificar"))
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
         self.layer_search = search_box()
         self.layer_search.textChanged.connect(self.apply_layer_search)
-        root.addWidget(self.layer_search)
+        self.cb_only_checked = QCheckBox("Só marcadas")
+        self.cb_only_checked.toggled.connect(self.apply_layer_search)
+        bar.addWidget(self.layer_search, 1)
+        bar.addWidget(self.cb_only_checked)
+        root.addLayout(bar)
         self.layers = QListWidget()
         self.layers.setFixedHeight(100)
         self.layers.setIconSize(QSize(16, 16))
         self.layers.setItemDelegate(StateDelegate(self.layers))
+        self.layers.viewport().installEventFilter(self)  # clique no ícone de estado abre o pop-up
         self.layer_state = {}  # id da camada -> (estado, dica)
         root.addWidget(self.layers)
 
@@ -313,6 +399,11 @@ class InPlaceDialog(QDialog):
             "inplace_tools/backup_dir", str(Path(QgsApplication.qgisSettingsDirPath()) / "inplace_backups")))
         cg.addWidget(self.cb_backup, 1, 0)
         cg.addWidget(self.backup_dir, 1, 1)
+        self.cb_autofix = QCheckBox("Corrigir problemas comuns automaticamente")
+        self.cb_autofix.setChecked(settings.value("inplace_tools/autofix", True, type=bool))
+        self.cb_autofix.setToolTip("Geometrias inválidas na camada, na máscara (numa cópia) e no resultado; "
+                                   "edições pendentes ao salvar.")
+        cg.addWidget(self.cb_autofix, 3, 0, 1, 2)
         self.cb_save = QCheckBox("Salvar na fonte ao concluir")
         self.cb_save.setToolTip("Desmarcado: o resultado fica no modo de edição para revisar, salvar ou desfazer (Ctrl+Z).")
         cg.addWidget(self.cb_save, 2, 0, 1, 2)
@@ -341,7 +432,7 @@ class InPlaceDialog(QDialog):
         root.addLayout(btns)
 
         self.btn_close.clicked.connect(self.close)
-        self.btn_cancel.clicked.connect(lambda: self.feedback and self.feedback.cancel())
+        self.btn_cancel.clicked.connect(lambda: self.task and self.task.cancel())
         self.btn_check.clicked.connect(lambda: self.run(apply=False))
         self.btn_apply.clicked.connect(lambda: self.run(apply=True))
         self.op_group.idClicked.connect(self.on_op)
@@ -359,9 +450,9 @@ class InPlaceDialog(QDialog):
                 return self.layers.item(i)
         return None
 
-    def _layer_state_changed(self, row, state, tip):
+    def _layer_state_changed(self, row, state):
         lid = self.run_ids[row]
-        self.layer_state[lid] = (state, tip)
+        self.layer_state[lid] = (state, "")
         it = self._item(lid)
         if it:
             self.layers.blockSignals(True)
@@ -383,8 +474,10 @@ class InPlaceDialog(QDialog):
         num.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl = QLabel(text)
         lbl.setObjectName("sec")
-        row.addWidget(num)
-        row.addWidget(lbl)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | VCENTER)
+        lbl.setFixedHeight(20)
+        row.addWidget(num, 0, VCENTER)
+        row.addWidget(lbl, 0, VCENTER)
         row.addStretch(1)
         return row
 
@@ -442,7 +535,10 @@ class InPlaceDialog(QDialog):
             lyr = QgsProject.instance().mapLayer(it.data(Qt.ItemDataRole.UserRole))
             # marcadas ficam sempre à vista: nada é processado escondido
             checked = it.checkState() == Qt.CheckState.Checked
-            it.setHidden(bool(lyr) and not checked and not name_matches(q, lyr.name()))
+            if self.cb_only_checked.isChecked():
+                it.setHidden(not checked)
+            else:
+                it.setHidden(bool(lyr) and not checked and not name_matches(q, lyr.name()))
 
     def update_compat(self):
         if self.op_group.checkedId() < 0:
@@ -545,6 +641,8 @@ class InPlaceDialog(QDialog):
         return w
 
     def on_layers_changed(self, *_):
+        if self.cb_only_checked.isChecked():
+            self.apply_layer_search()
         self.update_overlay_lists()
         self.refresh_field_lists()
 
@@ -590,14 +688,29 @@ class InPlaceDialog(QDialog):
             }[p.kind]()
         return vals
 
-    # ------------------------------------------------------------ execução
+    # ------------------------------------------------------------ cliques na lista
+    def eventFilter(self, obj, e):
+        if obj is self.layers.viewport() and e.type() == QEvent.Type.MouseButtonRelease:
+            idx = self.layers.indexAt(e.pos())
+            lid = idx.data(Qt.ItemDataRole.UserRole) if idx.isValid() else None
+            if idx.data(STATE_ROLE) and e.pos().x() >= self.layers.visualRect(idx).right() - 26 and lid in self.run_ids:
+                self.board.show_layer(self.run_ids.index(lid))
+                return True
+        return super().eventFilter(obj, e)
+
+    # ------------------------------------------------------------ execução (segundo plano)
     def _busy(self, busy):
         for w in (self.btn_check, self.btn_apply, self.btn_close, self.layers, self.param_card):
             w.setEnabled(not busy)
         for b in self.op_group.buttons():
             b.setEnabled(not busy)
         self.btn_cancel.setVisible(busy)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor) if busy else QApplication.restoreOverrideCursor()
+
+    def _fail(self, row, step, msg):
+        self.board.set(row, step, "error", [msg])
+        self.board.info(row, msg)
+        for st in STEPS[STEPS.index(step) + 1:]:
+            self.board.set(row, st, "skip", ["Não executado por causa do erro anterior."])
 
     def run(self, apply):
         layers = self.checked_layers()
@@ -606,116 +719,173 @@ class InPlaceDialog(QDialog):
             self.board.set_status("Marque ao menos uma camada a modificar.")
             return
         op, vals = self.op, self.values()
-        selected_only, save = self.rb_sel.isChecked(), self.cb_save.isChecked()
+        selected_only, save, autofix = self.rb_sel.isChecked(), self.cb_save.isChecked(), self.cb_autofix.isChecked()
         s = QgsSettings()
         s.setValue("inplace_tools/backup", self.cb_backup.isChecked())
         s.setValue("inplace_tools/backup_dir", self.backup_dir.filePath())
+        s.setValue("inplace_tools/autofix", autofix)
 
         self._clear_states()
         self.run_ids = [l.id() for l in layers]
         self.board.reset([l.name() for l in layers])
         self.adjustSize()
-        self.board.set_status(f"{op.label}: processando…")
+        self.ctx = {"layers": layers, "op": op, "apply": apply, "plans": {}, "snaps": {}}
+
+        # thread principal: checagens rápidas e retratos seguros das camadas
+        jobs = []
+        overlays = {p.key: engine.Snap(vals[p.key]) for p in op.params if p.kind == "layer" and vals.get(p.key)}
+        for row, lyr in enumerate(layers):
+            try:
+                chk = engine.validate(lyr, op, vals, selected_only, save, autofix)
+            except engine.InPlaceError as e:
+                self._fail(row, "Validar", str(e))
+                continue
+            snap = engine.Snap(lyr)
+            self.ctx["snaps"][row] = snap
+            jobs.append((row, snap, chk))
+
+        def work(task):
+            for row, snap, chk in jobs:
+                if task.isCanceled():
+                    break
+                cur = ["Validar"]
+
+                def step(name, state, lines=None, row=row):
+                    cur[0] = name
+                    task.stepped.emit(row, name, state, lines)
+                try:
+                    self.ctx["plans"][row] = engine.analyze(snap, op, vals, overlays, selected_only, chk, autofix,
+                                                            task.feedback, step)
+                except Exception as e:
+                    msg = str(e) if isinstance(e, engine.InPlaceError) else f"Erro inesperado: {e}"
+                    if not isinstance(e, engine.InPlaceError):
+                        QgsMessageLog.logMessage(traceback.format_exc(), TAG, Qgis.MessageLevel.Critical)
+                    task.stepped.emit(row, cur[0], "error", [msg])
+
+        self._start(f"InPlace: {op.label}", work, self._analysis_done)
+
+    def _start(self, label, fn, done):
         self._busy(True)
-        self.feedback = QgsProcessingFeedback()
-        self.feedback.progressChanged.connect(
-            lambda v: (self.board.set_status(f"{op.label}: processando… {int(v)}%"), QApplication.processEvents()))
-        plans = {}
-        try:
-            # ponytail: roda na thread da interface (o Cancelar funciona entre etapas/progresso); QgsTask se travar em bases enormes
-            for row, lyr in enumerate(layers):
-                plans[row] = self._dry_run(row, lyr, op, vals, selected_only, save)
-            if apply:
-                self._apply_all(layers, plans, op, save)
-            else:
-                for row in plans:
-                    for st in ("Backup", "Aplicar"):
-                        self.board.set(row, st, "skip")
-        finally:
-            self._busy(False)
-        self._finish(layers, plans, apply)
+        self.board.set_status(f"{self.ctx['op'].label}: processando em segundo plano…")
+        self.task = engine.Worker(label, fn, done)
+        self.task.stepped.connect(self._on_step)
+        self.task.progressChanged.connect(
+            lambda v: self.board.set_status(f"{self.ctx['op'].label}: processando em segundo plano… {int(v)}%"))
+        QgsApplication.taskManager().addTask(self.task)
 
-    def _step(self, row, step, fn):
-        self.board.set(row, step, "running")
-        try:
-            return fn()
-        except Exception as e:
-            msg = str(e) if isinstance(e, engine.InPlaceError) else f"Erro inesperado: {e}"
-            if not isinstance(e, engine.InPlaceError):
-                QgsMessageLog.logMessage(traceback.format_exc(), TAG, Qgis.MessageLevel.Critical)
-            self.board.set(row, step, "error", msg)
-            self.board.info(row, msg, msg)
-            for st in STEPS[STEPS.index(step) + 1:]:
-                self.board.set(row, st, "skip")
-            raise _Stop
+    def _end_task(self):
+        self.task = None
+        self._busy(False)
 
-    def _dry_run(self, row, lyr, op, vals, selected_only, save):
-        try:
-            warns = self._step(row, "Validar", lambda: engine.validate(lyr, op, vals, selected_only, save))
-            self.board.set(row, "Validar", "warn" if warns else "ok", "\n".join(warns))
-            out, fids = self._step(row, "Processar", lambda: self._process(lyr, op, vals, selected_only))
-            self.board.set(row, "Processar", "ok")
-            plan = self._step(row, "Conferir", lambda: engine.make_plan(lyr, op, vals, fids, out, selected_only))
-            plan.warnings = warns + plan.warnings
-            self.board.set(row, "Conferir", "warn" if plan.warnings or plan.risky else "ok", "\n".join(plan.warnings))
-            self.board.info(row, plan.summary(), "\n".join(plan.warnings))
-            return plan
-        except _Stop:
-            return None
-
-    def _process(self, lyr, op, vals, selected_only):
-        mem, fids = engine.prepare(lyr, selected_only)
-        return engine.process(op, vals, mem, self.feedback), fids
-
-    def _apply_all(self, layers, plans, op, save):
-        ready = {r: p for r, p in plans.items() if p}
-        if not ready:
+    def _on_step(self, row, step, state, lines):
+        if state == "error":
+            self._fail(row, step, (lines or ["Erro."])[0])
             return
-        if save or any(p.risky for p in ready.values()):
-            text = ("As seguintes alterações serão aplicadas nas camadas originais:\n\n" + "\n".join(
+        self.board.set(row, step, state, lines)
+        plan = self.ctx["plans"].get(row)
+        if step == "Conferir" and state != "running" and plan:
+            self.board.info(row, plan.summary())
+
+    def _analysis_done(self, task, ok):
+        if task.error:
+            QgsMessageLog.logMessage(task.error, TAG, Qgis.MessageLevel.Critical)
+        self._end_task()
+        plans = self.ctx["plans"]
+        for row, plan in plans.items():  # o resumo também é setado aqui (o sinal pode chegar antes do plano)
+            self.board.info(row, plan.summary())
+        canceled = not ok and not task.error
+        for row in range(len(self.ctx["layers"])):
+            if row not in plans and "error" not in self.board.rows[row]["states"]:
+                for st in STEPS:
+                    if self.board.rows[row]["states"][STEPS.index(st)] in ("pending", "running"):
+                        self.board.set(row, st, "skip", ["Cancelado." if canceled else "Não executado."])
+        if not self.ctx["apply"] or canceled:
+            for row in plans:
+                for st in ("Backup", "Aplicar"):
+                    self.board.set(row, st, "skip", ["Só conferência: nada foi aplicado."])
+            return self._finish()
+        self._confirm_and_backup()
+
+    def _confirm_and_backup(self):
+        layers, plans = self.ctx["layers"], self.ctx["plans"]
+        if not plans:
+            return self._finish()
+        if any(p.save or p.risky for p in plans.values()):
+            text = "As seguintes alterações serão aplicadas nas camadas originais:\n\n" + "\n".join(
                 f"• {layers[r].name()}: {p.summary()}" + "".join(f"\n    ⚠ {w}" for w in p.warnings)
-                for r, p in ready.items()))
-            if save:
+                for r, p in plans.items())
+            if any(p.save for p in plans.values()):
                 text += "\n\nAs alterações serão GRAVADAS na fonte de dados."
             if QMessageBox.question(self, "Confirmar aplicação", text) != QMessageBox.StandardButton.Yes:
-                for r in ready:
-                    self.board.set(r, "Backup", "skip")
-                    self.board.set(r, "Aplicar", "skip", "Cancelado pelo usuário.")
-                return
-        for r, plan in ready.items():
-            lyr = layers[r]
-            try:
-                if self.cb_backup.isChecked():
-                    path = self._step(r, "Backup", lambda: engine.backup(lyr, self.backup_dir.filePath()))
-                    self.board.set(r, "Backup", "ok", path)
-                    QgsMessageLog.logMessage(f"Backup de {lyr.name()}: {path}", TAG, Qgis.MessageLevel.Info)
-                else:
-                    self.board.set(r, "Backup", "skip", "Backup desativado.")
-                msg = self._step(r, "Aplicar", lambda: engine.apply(lyr, plan, op.label, save))
-                self.board.set(r, "Aplicar", "ok", msg)
-                self.board.info(r, plan.summary(), msg)
-            except _Stop:
-                pass
+                for r in plans:
+                    self.board.set(r, "Backup", "skip", ["Cancelado por você."])
+                    self.board.set(r, "Aplicar", "skip", ["Cancelado por você."])
+                return self._finish()
+        do_backup, folder = self.cb_backup.isChecked(), self.backup_dir.filePath()
+        jobs = [(r, self.ctx["snaps"][r], p) for r, p in plans.items()]
 
-    def _finish(self, layers, plans, apply):
+        def work(task):
+            for row, snap, plan in jobs:
+                if task.isCanceled():
+                    break
+                cur = "Backup"
+                try:
+                    if do_backup:
+                        task.stepped.emit(row, "Backup", "running", None)
+                        path = engine.backup(snap, folder)
+                        task.stepped.emit(row, "Backup", "ok", [f"Backup salvo em: {path}"])
+                    else:
+                        task.stepped.emit(row, "Backup", "skip", ["Backup desativado."])
+                    if plan.mode == "swap":
+                        cur = "Aplicar"
+                        task.stepped.emit(row, "Aplicar", "running", None)
+                        engine.write_swap(snap, plan)
+                    plan.ready = True
+                except Exception as e:
+                    task.stepped.emit(row, cur, "error", [str(e)])
+
+        self._start(f"InPlace: backup de {len(jobs)} camada(s)", work, self._apply_main)
+
+    def _apply_main(self, task, ok):
+        """Aplicar mexe no buffer de edição: tem que ser na thread principal."""
+        if task.error:
+            QgsMessageLog.logMessage(task.error, TAG, Qgis.MessageLevel.Critical)
+        self._end_task()
+        layers, op = self.ctx["layers"], self.ctx["op"]
+        for row, plan in self.ctx["plans"].items():
+            if not plan.ready:
+                if self.board.rows[row]["states"][-1] in ("pending", "running"):
+                    self.board.set(row, "Aplicar", "skip", ["Cancelado."])
+                continue
+            lyr = QgsProject.instance().mapLayer(layers[row].id())
+            try:
+                if lyr is None:
+                    raise engine.InPlaceError("A camada foi removida do projeto durante o processamento.")
+                self.board.set(row, "Aplicar", "running")
+                msg = engine.apply(lyr, plan, op.label)
+                self.board.set(row, "Aplicar", "ok", [msg])
+            except Exception as e:
+                if not isinstance(e, engine.InPlaceError):
+                    QgsMessageLog.logMessage(traceback.format_exc(), TAG, Qgis.MessageLevel.Critical)
+                self._fail(row, "Aplicar", str(e))
+        self._finish()
+
+    def _finish(self):
         states = [row["states"] for row in self.board.rows]
         errors = sum("error" in st for st in states)
-        if apply:
+        if self.ctx["apply"]:
             done = sum(st[-1] == "ok" for st in states)
-            text = f"{done} de {len(layers)} camada(s) atualizada(s)."
-            if done and not self.cb_save.isChecked():
+            text = f"{done} de {len(states)} camada(s) atualizada(s)."
+            if done and not all(p.save for p in self.ctx["plans"].values()):
                 text += " Revise e salve no modo de edição."
         else:
             text = "Conferência concluída. Nada foi alterado."
         if errors:
-            text += f" {errors} com erro."
+            text += f" {errors} com erro: clique no ícone vermelho."
         self.board.set_status(text)
+        self.adjustSize()
 
     def closeEvent(self, e):
-        if self.feedback:
-            self.feedback.cancel()
+        if getattr(self, "task", None):
+            self.task.cancel()
         super().closeEvent(e)
-
-
-class _Stop(Exception):
-    pass

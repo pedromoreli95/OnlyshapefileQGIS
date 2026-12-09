@@ -1,4 +1,8 @@
-"""Núcleo: processa numa cópia em memória (fora do projeto) e devolve o resultado à camada original."""
+"""Núcleo: processa numa cópia em memória (fora do projeto) e devolve o resultado à camada original.
+
+Threads: `validate` e `apply` rodam na thread principal (mexem na camada do projeto). `analyze`,
+`backup` e `write_swap` rodam em segundo plano e só leem `Snap` (retrato da camada seguro para threads).
+"""
 import re
 import shutil
 from collections import defaultdict
@@ -6,9 +10,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from qgis.core import (Qgis, QgsDataProvider, QgsFeature, QgsFeatureRequest, QgsField, QgsFields,
-                       QgsGeometry, QgsMemoryProviderUtils, QgsProcessingContext, QgsProcessingUtils,
-                       QgsProject, QgsVectorFileWriter, QgsVectorLayer, QgsVectorLayerUtils, QgsWkbTypes)
+from qgis.core import (Qgis, QgsApplication, QgsDataProvider, QgsFeature, QgsFeatureRequest, QgsField,
+                       QgsFields, QgsGeometry, QgsMemoryProviderUtils, QgsProcessingContext,
+                       QgsProcessingFeedback, QgsProject,
+                       QgsVectorFileWriter, QgsVectorLayer, QgsVectorLayerFeatureSource, QgsVectorLayerUtils,
+                       QgsWkbTypes)
 from qgis.PyQt.QtCore import QMetaType
 
 HELPER = "__ipt_fid"  # guarda o fid original através do algoritmo
@@ -38,20 +44,95 @@ def safe_name(text):
 
 
 def source_file(layer):
-    """Arquivo da fonte para provedores OGR, senão None."""
+    """Arquivo da fonte para provedores OGR, senão None (aceita QgsVectorLayer ou Snap)."""
     if layer.providerType() != "ogr":
         return None
     p = Path(layer.source().split("|")[0])
     return p if p.is_file() else None
 
 
-# ---------------------------------------------------------------- 1. validar
-def validate(layer, op, values, selected_only, save):
-    """Levanta InPlaceError se não for seguro seguir; devolve avisos."""
+class Snap:
+    """Retrato da camada tirado na thread principal, lido com segurança em segundo plano."""
+
+    def __init__(self, layer):
+        self._src = QgsVectorLayerFeatureSource(layer)  # inclui o buffer de edição
+        self._name, self._id = layer.name(), layer.id()
+        self._fields, self._crs = QgsFields(layer.fields()), layer.crs()
+        self._wkb, self._gtype = layer.wkbType(), layer.geometryType()
+        self._provider, self._source = layer.providerType(), layer.source()
+        self._editable, self._count = layer.isEditable(), layer.featureCount()
+        self._selected = layer.selectedFeatureIds()
+
+    def getFeatures(self, request=None):
+        return self._src.getFeatures(request or QgsFeatureRequest())
+
+    name = lambda self: self._name
+    id = lambda self: self._id
+    fields = lambda self: self._fields
+    crs = lambda self: self._crs
+    wkbType = lambda self: self._wkb
+    geometryType = lambda self: self._gtype
+    providerType = lambda self: self._provider
+    source = lambda self: self._source
+    isEditable = lambda self: self._editable
+    featureCount = lambda self: self._count
+    selectedFeatureIds = lambda self: self._selected
+
+
+def repair(geom, geom_type):
+    """makeValid mantendo só as partes do tipo da camada (sem coleções mistas)."""
+    fixed = geom.makeValid()
+    fixed.convertGeometryCollectionToSubclass(geom_type)  # não faz nada se não for coleção
+    return fixed
+
+
+def _scope_request(layer, selected_only):
+    req = QgsFeatureRequest()
+    if selected_only:
+        req.setFilterFids(layer.selectedFeatureIds())
+    return req
+
+
+def copy_layer(snap, fix=False, selected_only=False, helper=False):
+    """Cópia em memória, nunca registrada no projeto. `helper` guarda o fid original."""
+    fields = QgsFields(snap.fields())
+    if helper:
+        fields.append(_int64_field(HELPER))
+    # corrigir pode transformar uma parte em várias: a cópia passa a aceitar multipartes
+    wkb = QgsWkbTypes.multiType(snap.wkbType()) if fix else snap.wkbType()
+    mem = QgsMemoryProviderUtils.createMemoryLayer(snap.name(), fields, wkb, snap.crs())
+    feats = []
+    for f in snap.getFeatures(_scope_request(snap, selected_only)):
+        nf = QgsFeature(fields)
+        g = f.geometry()
+        if fix and f.hasGeometry() and not g.isGeosValid():
+            g = repair(g, snap.geometryType())
+        nf.setGeometry(g)
+        nf.setAttributes(f.attributes() + [f.id()] if helper else f.attributes())
+        feats.append(nf)
+    mem.dataProvider().addFeatures(feats)
+    return mem
+
+
+def count_invalid(layer, request=None):
+    return sum(1 for f in layer.getFeatures(request or QgsFeatureRequest())
+               if f.hasGeometry() and not f.geometry().isGeosValid())
+
+
+# ---------------------------------------------------------------- 1. validar (thread principal, rápido)
+@dataclass
+class Check:
+    warnings: list = field(default_factory=list)  # o usuário precisa saber
+    notes: list = field(default_factory=list)     # informativo / corrigido automaticamente
+    save: bool = False
+
+
+def validate(layer, op, values, selected_only, save, autofix=True):
+    """Levanta InPlaceError se não for seguro seguir."""
     if not layer or not layer.isValid():
         raise InPlaceError("Camada indisponível ou fonte inválida.")
     if layer.readOnly() or not layer.supportsEditing():
-        raise InPlaceError("Camada somente leitura / provedor sem edição.")
+        raise InPlaceError("Camada somente leitura ou provedor sem edição.")
     if layer.geometryType() not in op.geoms:
         raise InPlaceError(f"‘{op.label}’ não se aplica a este tipo de geometria.")
     for p in op.params:
@@ -64,39 +145,58 @@ def validate(layer, op, values, selected_only, save):
         if p.kind == "crs" and not values[p.key].isValid():
             raise InPlaceError("SRC de destino inválido.")
     if selected_only and not layer.selectedFeatureCount():
-        raise InPlaceError("Nenhuma feição selecionada.")
+        raise InPlaceError("Nenhuma feição selecionada nesta camada. Selecione feições no mapa "
+                           "ou use ‘Camada inteira’.")
+    chk = Check(save=save)
     if save and layer.isEditable() and layer.isModified():
-        raise InPlaceError("Há edições pendentes suas nesta camada; salve-as ou descarte-as antes "
-                           "(ou desmarque ‘Salvar na fonte’).")
-    warns = []
-    bad = sum(1 for f in layer.getFeatures(_scope_request(layer, selected_only))
-              if f.hasGeometry() and not f.geometry().isGeosValid())
-    if bad and op.id != "fix":
-        warns.append(f"{bad} geometria(s) inválida(s) na entrada — considere ‘Corrigir’ antes.")
-    return warns
+        if not autofix:
+            raise InPlaceError("Há edições suas pendentes nesta camada; salvar gravaria também essas edições. "
+                               "Salve-as ou descarte-as antes, ou desmarque ‘Salvar na fonte’.")
+        chk.save = False
+        chk.notes.append("A camada já tinha edições suas pendentes: o resultado fica no modo de edição, "
+                         "sem salvar, para não gravar as suas edições junto.")
+    return chk
 
 
-def _scope_request(layer, selected_only):
-    req = QgsFeatureRequest()
-    if selected_only:
-        req.setFilterFids(layer.selectedFeatureIds())
-    return req
+# ---------------------------------------------------------------- 2-3. analisar (segundo plano)
+def analyze(snap, op, values, overlays, selected_only, chk, autofix, feedback, step=lambda *a: None):
+    """Validar (geometrias) → Processar → Conferir. `overlays`: {chave: Snap}. Devolve o Plan."""
+    step("Validar", "running")
+    fix_input = False
+    if op.id != "fix":
+        bad = count_invalid(snap, _scope_request(snap, selected_only))
+        if bad and autofix:
+            fix_input = True
+            chk.notes.append(f"{bad} geometria(s) inválida(s) da camada corrigida(s) automaticamente.")
+        elif bad:
+            chk.warnings.append(f"{bad} geometria(s) inválida(s) na camada: o resultado pode sair incompleto. "
+                                "Ative ‘Corrigir problemas comuns automaticamente’.")
+    fix_keys = []
+    for key, ov in overlays.items():
+        n = count_invalid(ov)
+        if n and autofix:
+            fix_keys.append(key)
+            chk.notes.append(f"{n} geometria(s) inválida(s) em ‘{ov.name()}’ corrigida(s) numa cópia "
+                             "(a camada original não é alterada).")
+        elif n:
+            chk.warnings.append(f"{n} geometria(s) inválida(s) em ‘{ov.name()}’: costuma fazer o algoritmo falhar. "
+                                "Ative ‘Corrigir problemas comuns automaticamente’.")
+    step("Validar", "warn" if chk.warnings else "ok", chk.warnings + chk.notes or ["Camada pronta para processar."])
+    if feedback.isCanceled():
+        raise InPlaceError("Cancelado.")
 
+    step("Processar", "running")
+    mem = copy_layer(snap, fix_input, selected_only, helper=True)
+    fids = [f[HELPER] for f in mem.getFeatures()]
+    vals = {**values, **{k: copy_layer(ov, k in fix_keys) for k, ov in overlays.items()}}
+    out = process(op, vals, mem, feedback)
+    step("Processar", "ok", [f"{len(fids):,} feição(ões) processada(s) por {op.alg}.".replace(",", ".")])
 
-# ---------------------------------------------------------------- 2. processar
-def prepare(layer, selected_only):
-    """Cópia em memória (nunca registrada no projeto) com o fid original num campo auxiliar."""
-    fields = QgsFields(layer.fields())
-    fields.append(_int64_field(HELPER))
-    mem = QgsMemoryProviderUtils.createMemoryLayer("ipt_input", fields, layer.wkbType(), layer.crs())
-    feats = []
-    for f in layer.getFeatures(_scope_request(layer, selected_only)):
-        nf = QgsFeature(fields)
-        nf.setGeometry(f.geometry())
-        nf.setAttributes(f.attributes() + [f.id()])
-        feats.append(nf)
-    mem.dataProvider().addFeatures(feats)
-    return mem, [f[HELPER] for f in feats]
+    step("Conferir", "running")
+    plan = make_plan(snap, op, values, fids, out, selected_only, autofix)
+    plan.save = chk.save
+    step("Conferir", "warn" if plan.warnings else "ok", [plan.summary()] + plan.warnings + plan.notes)
+    return plan
 
 
 def build_params(op, values, mem):
@@ -106,28 +206,39 @@ def build_params(op, values, mem):
     if op.id == "intersection":
         params["INPUT_FIELDS"] = []  # todos os da camada de entrada
         if not values["OVERLAY_FIELDS"]:
-            params["OVERLAY_FIELDS"] = [values["OVERLAY"].fields()[0].name()] if values["OVERLAY"].fields().count() else []
+            ov = values["OVERLAY"]
+            params["OVERLAY_FIELDS"] = [ov.fields()[0].name()] if ov.fields().count() else []
     return params
 
 
 def process(op, values, mem, feedback):
-    import processing
+    alg = QgsApplication.processingRegistry().createAlgorithmById(op.alg)
+    if alg is None:
+        raise InPlaceError(f"Algoritmo {op.alg} não encontrado nesta instalação do QGIS.")
     ctx = QgsProcessingContext()
-    ctx.setProject(QgsProject.instance())
+    ctx.setTransformContext(QgsProject.instance().transformContext())
     # sem isso o Processing descartaria geometrias inválidas, e nós as excluiríamos
     ctx.setInvalidGeometryCheck(_no_geometry_check())
-    res = processing.run(op.alg, build_params(op, values, mem), feedback=feedback, context=ctx)
-    out = res["OUTPUT"]
-    if isinstance(out, str):
-        out = QgsProcessingUtils.mapLayerFromString(out, ctx) or ctx.takeResultLayer(out)
-    if not isinstance(out, QgsVectorLayer) or not out.isValid():
-        raise InPlaceError("O algoritmo não devolveu um resultado válido.")
+    try:
+        res, ok = alg.run(build_params(op, values, mem), ctx, feedback)
+    except Exception as e:
+        res, ok = {}, False
+        feedback.reportError(str(e))
     if feedback.isCanceled():
         raise InPlaceError("Cancelado.")
+    if not ok:
+        err = feedback.textLog().strip().splitlines()[-1:] if hasattr(feedback, "textLog") else []
+        msg = err[0].rstrip(". ") if err else "erro desconhecido"
+        hint = (" Geralmente é causado por geometrias inválidas: ative ‘Corrigir problemas comuns automaticamente’."
+                if re.search(r"(?i)topology|invalid|inválid|geos", msg) else "")
+        raise InPlaceError(f"O algoritmo falhou: {msg}.{hint}")
+    out = ctx.takeResultLayer(res["OUTPUT"])
+    if not isinstance(out, QgsVectorLayer) or not out.isValid():
+        raise InPlaceError("O algoritmo não devolveu um resultado válido.")
+    out.moveToThread(QgsApplication.instance().thread())  # o resultado será usado na thread principal
     return out
 
 
-# ---------------------------------------------------------------- 3. conferir
 @dataclass
 class Plan:
     mode: str                      # "edit" (buffer de edição) | "swap" (nova fonte, mesmo ID)
@@ -138,7 +249,11 @@ class Plan:
     adds: list = field(default_factory=list)      # (fid de origem, geom, {campo: valor})
     new_fields: list = field(default_factory=list)
     result: QgsVectorLayer = None
+    swap_uri: str = ""
+    save: bool = False
+    ready: bool = False            # backup/gravação concluídos: pode aplicar
     warnings: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
 
     @property
     def total_after(self):
@@ -163,22 +278,22 @@ class Plan:
         return s
 
 
-def make_plan(layer, op, values, scope_fids, out, selected_only):
+def make_plan(layer, op, values, scope_fids, out, selected_only, autofix=True):
     plan = Plan("edit", total_before=layer.featureCount(), scope=len(scope_fids))
     same_type = out.geometryType() == layer.geometryType()
     same_crs = out.crs() == layer.crs()
     if not (same_type and same_crs):
         plan.mode, plan.result = "swap", out
         if selected_only:
-            raise InPlaceError("Esta operação muda o tipo de geometria/SRC: use a camada inteira.")
+            raise InPlaceError("Esta operação muda o tipo de geometria/SRC: use ‘Camada inteira’.")
         if layer.providerType() not in ("ogr", "memory") or (layer.providerType() == "ogr" and not source_file(layer)):
             raise InPlaceError(f"Mudança estrutural não suportada no provedor ‘{layer.providerType()}’.")
         if layer.isEditable():
             raise InPlaceError("Encerre a edição da camada antes de uma mudança estrutural.")
         what = [] if same_type else [f"geometria {QgsWkbTypes.displayString(out.wkbType())}"]
         what += [] if same_crs else [f"SRC {out.crs().authid()}"]
-        plan.warnings.append("Mudança estrutural (" + ", ".join(what) + "): a fonte será substituída, "
-                             "o ID da camada é mantido; simbologia pode precisar de ajuste.")
+        plan.warnings.append("Mudança estrutural (" + ", ".join(what) + "): a fonte será substituída por um "
+                             "GeoPackage novo e o ID da camada é mantido; a simbologia pode precisar de ajuste.")
         _count_bad(plan, (f.geometry() for f in out.getFeatures()))
         return plan
 
@@ -189,13 +304,16 @@ def make_plan(layer, op, values, scope_fids, out, selected_only):
     new_names = [f.name() for f in plan.new_fields]
 
     pieces = defaultdict(list)
-    incompatible = exploded = 0
+    incompatible = exploded = repaired = 0
     for f in out.getFeatures():
         attrs = {n: f[n] for n in new_names}
         g = f.geometry()
         if g.isNull():
             pieces[f[HELPER]].append((QgsGeometry(), attrs))
             continue
+        if autofix and not g.isEmpty() and not g.isGeosValid():
+            g = repair(g, layer.geometryType())
+            repaired += 1
         parts = g.coerceToType(layer.wkbType()) if QgsWkbTypes.geometryType(g.wkbType()) == layer.geometryType() else []
         if not parts:
             incompatible += 1
@@ -213,10 +331,15 @@ def make_plan(layer, op, values, scope_fids, out, selected_only):
             continue
         plan.changes[fid] = got[0]
         plan.adds += [(fid, g, a) for g, a in got[1:]]
+    if repaired:
+        plan.notes.append(f"{repaired} geometria(s) inválida(s) do resultado corrigida(s) automaticamente.")
+    if plan.deletes:
+        plan.notes.append(f"{len(plan.deletes):,} feição(ões) será(ão) excluída(s): ficaram fora do resultado."
+                          .replace(",", "."))
+    if exploded:
+        plan.notes.append(f"{exploded} resultado(s) multipartes viraram várias feições (a camada é de parte única).")
     if incompatible:
         plan.warnings.append(f"{incompatible} resultado(s) com geometria incompatível com a camada foram ignorados.")
-    if exploded:
-        plan.warnings.append(f"{exploded} resultado(s) multipartes viraram várias feições (a camada é de parte única).")
     if kept:
         plan.warnings.append(f"{kept} feição(ões) sem resultado foram mantidas como estavam.")
     _count_bad(plan, (g for g, _ in plan.changes.values()))
@@ -238,23 +361,35 @@ def _count_bad(plan, geoms):
         plan.warnings.append(f"{bad} geometria(s) inválida(s) no resultado.")
 
 
-# ---------------------------------------------------------------- 4. backup
-def backup(layer, folder):
+# ---------------------------------------------------------------- 4. backup (segundo plano)
+def backup(snap, folder):
     """Cópia da fonte como está gravada (sem o buffer de edição). Devolve o caminho."""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = Path(folder) / f"{ts}_{safe_name(layer.name())}"
+    base = Path(folder) / f"{ts}_{safe_name(snap.name())}"
     base.parent.mkdir(parents=True, exist_ok=True)
-    src = source_file(layer)
+    src = source_file(snap)
     if src and src.suffix.lower() == ".shp":
         base.mkdir()
         for p in src.parent.glob(src.stem + ".*"):  # .shp .shx .dbf .prj .cpg .qix ...
             shutil.copy2(p, base / p.name)
         return str(base)
     # GPKG, PostGIS, memória...: exporta só esta tabela, nunca o banco inteiro
-    stored = layer if layer.providerType() == "memory" else QgsVectorLayer(layer.source(), "bk", layer.providerType())
+    stored = copy_layer(snap) if snap.providerType() == "memory" else \
+        QgsVectorLayer(snap.source(), "bk", snap.providerType())
     dest = base.with_suffix(".gpkg")
-    _write_gpkg(stored, dest, safe_name(layer.name()))
+    _write_gpkg(stored, dest, safe_name(snap.name()))
     return str(dest)
+
+
+def write_swap(snap, plan):
+    """Mudança estrutural em arquivo: grava o resultado num GeoPackage novo ao lado da fonte."""
+    if plan.mode != "swap" or snap.providerType() != "ogr":
+        return
+    src, table = source_file(snap), safe_name(snap.name())
+    dest = src.parent / f"{src.stem}_{datetime.now():%Y%m%d_%H%M%S}.gpkg"
+    keep = [i for i, f in enumerate(plan.result.fields()) if f.name() != HELPER]
+    _write_gpkg(plan.result, dest, table, keep)
+    plan.swap_uri = f"{dest}|layername={table}"
 
 
 def _write_gpkg(layer, dest, table, attributes=None):
@@ -268,10 +403,12 @@ def _write_gpkg(layer, dest, table, attributes=None):
         raise InPlaceError(f"Falha ao gravar {dest}: {res[1]}")
 
 
-# ---------------------------------------------------------------- 5. aplicar
-def apply(layer, plan, label, save):
+# ---------------------------------------------------------------- 5. aplicar (thread principal)
+def apply(layer, plan, label):
     if plan.mode == "swap":
         return _apply_swap(layer, plan)
+    if layer.featureCount() != plan.total_before:
+        raise InPlaceError("A camada mudou durante o processamento. Confira de novo antes de aplicar.")
     was_editing = layer.isEditable()
     if not was_editing and not layer.startEditing():
         raise InPlaceError("Não foi possível iniciar a edição da camada.")
@@ -306,23 +443,23 @@ def apply(layer, plan, label, save):
     if layer.featureCount() != plan.total_after:
         raise InPlaceError(f"Conferência falhou: {layer.featureCount()} feições, esperado {plan.total_after}. "
                            "Use Ctrl+Z na camada para desfazer.")
-    if not save:
-        return "Alterações no modo de edição — revise e salve (ou Ctrl+Z para desfazer)."
+    if not plan.save:
+        return "Alterações no modo de edição: revise e salve, ou Ctrl+Z para desfazer."
     if not layer.commitChanges():
         errors = "; ".join(layer.commitErrors())
         layer.rollBack()
         raise InPlaceError(f"A fonte recusou a gravação; nada foi salvo. {errors}")
     if layer.featureCount() != plan.total_after:
-        raise InPlaceError("Gravado, mas a contagem final não confere — restaure pelo backup.")
+        raise InPlaceError("Gravado, mas a contagem final não confere: restaure pelo backup.")
     return "Gravado na fonte."
 
 
 def _apply_swap(layer, plan):
     """Troca a fonte mantendo o mesmo objeto de camada (ID, nome, posição, layouts)."""
     out = plan.result
-    keep = [i for i, f in enumerate(out.fields()) if f.name() != HELPER]
     name = layer.name()
     if layer.providerType() == "memory":
+        keep = [i for i, f in enumerate(out.fields()) if f.name() != HELPER]
         crs = out.crs().authid() or "wkt:" + out.crs().toWkt()
         layer.setDataSource(f"{QgsWkbTypes.displayString(out.wkbType())}?crs={crs}", name, "memory",
                             QgsDataProvider.ProviderOptions())
@@ -339,12 +476,47 @@ def _apply_swap(layer, plan):
         layer.updateExtents()
         dest = "memória"
     else:
-        src = source_file(layer)
-        table = safe_name(name)
-        dest = src.parent / f"{src.stem}_{datetime.now():%Y%m%d_%H%M%S}.gpkg"
-        _write_gpkg(out, dest, table, keep)
-        layer.setDataSource(f"{dest}|layername={table}", name, "ogr", QgsDataProvider.ProviderOptions())
+        if not plan.swap_uri:
+            raise InPlaceError("O GeoPackage do resultado não foi gravado.")
+        layer.setDataSource(plan.swap_uri, name, "ogr", QgsDataProvider.ProviderOptions())
+        dest = plan.swap_uri.split("|")[0]
     if not layer.isValid() or layer.featureCount() != out.featureCount() or layer.crs() != out.crs():
         raise InPlaceError("A nova fonte não confere com o resultado. A fonte original não foi alterada.")
     layer.triggerRepaint()
     return f"Fonte substituída por {dest} (original intacto)."
+
+
+# ---------------------------------------------------------------- tarefa em segundo plano
+from qgis.core import QgsTask  # noqa: E402
+from qgis.PyQt.QtCore import pyqtSignal  # noqa: E402
+
+
+class Worker(QgsTask):
+    """Roda `fn(task)` fora da thread principal; aparece na barra de tarefas do QGIS e pode ser cancelada."""
+    stepped = pyqtSignal(int, str, str, object)  # linha, etapa, estado, linhas de texto
+
+    def __init__(self, label, fn, on_done):
+        super().__init__(label, QgsTask.Flag.CanCancel)
+        self.fn, self.on_done = fn, on_done
+        self.feedback = QgsProcessingFeedback()
+        self.feedback.progressChanged.connect(self.setProgress)
+        self.error = None
+
+    def run(self):
+        try:
+            self.fn(self)
+            return not self.isCanceled()
+        except Exception:
+            import traceback
+            self.error = traceback.format_exc()
+            return False
+
+    def cancel(self):
+        self.feedback.cancel()
+        super().cancel()
+
+    def finished(self, ok):
+        try:
+            self.on_done(self, ok)
+        except RuntimeError:  # janela já destruída (plugin descarregado)
+            pass

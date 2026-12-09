@@ -58,16 +58,21 @@ MASK = mem("Polygon", ["POLYGON((5 -5,25 -5,25 15,5 15,5 -5))"], "mascara")
 P.addMapLayer(MASK)
 
 
-def run(lyr, op_id, values=None, selected=False, save_=True, backup=True):
+def run(lyr, op_id, values=None, selected=False, save_=True, backup=True, autofix=True):
     op = OP[op_id]
     values = values or {}
-    engine.validate(lyr, op, values, selected, save_)
-    m, fids = engine.prepare(lyr, selected)
-    out = engine.process(op, values, m, QgsProcessingFeedback())
-    plan = engine.make_plan(lyr, op, values, fids, out, selected)
-    bk = engine.backup(lyr, TMP / "bk") if backup else None
-    msg = engine.apply(lyr, plan, op.label, save_)
+    chk = engine.validate(lyr, op, values, selected, save_, autofix)
+    overlays = {p.key: engine.Snap(values[p.key]) for p in op.params if p.kind == "layer"}
+    snap = engine.Snap(lyr)
+    plan = engine.analyze(snap, op, values, overlays, selected, chk, autofix, QgsProcessingFeedback())
+    bk = engine.backup(snap, TMP / "bk") if backup else None
+    engine.write_swap(snap, plan)
+    msg = engine.apply(lyr, plan, op.label)
     return plan, bk, msg
+
+
+def count_ok(lyr):
+    return lyr.featureCount() == 1 and not next(lyr.getFeatures()).geometry().isGeosValid()  # intacta
 
 
 def area(lyr):
@@ -133,7 +138,7 @@ assert d.featureCount() == 2 and area(d) == 300
 d1 = mem("Polygon", SQUARES, "d1")
 P.addMapLayer(d1)
 plan, *_ = run(d1, "dissolve", {"FIELD": ["cod"], "SEPARATE_DISJOINT": False})
-assert d1.featureCount() == 3 and any("multipartes" in w for w in plan.warnings)
+assert d1.featureCount() == 3 and any("multipartes" in w for w in plan.notes)
 print("ok  dissolver")
 
 # --- interseção incorporando campos
@@ -188,16 +193,34 @@ except engine.InPlaceError:
     pass
 sp.startEditing(); sp.changeAttributeValue(next(sp.getFeatures()).id(), 1, "editado")
 try:
-    run(sp, "clip", {"OVERLAY": MASK}); raise SystemExit("deveria recusar salvar com edição pendente")
+    run(sp, "clip", {"OVERLAY": MASK}, autofix=False); raise SystemExit("deveria recusar salvar com edição pendente")
 except engine.InPlaceError:
     pass
+plan, *_ = run(sp, "clip", {"OVERLAY": MASK})  # com correção automática: aplica sem salvar
+assert sp.isEditable() and sp.isModified() and not plan.save
 sp.rollBack()
 empty = mem("Polygon", ["POLYGON((100 100,110 100,110 110,100 110,100 100))"], "vazio"); P.addMapLayer(empty)
-m, f = engine.prepare(empty, False)
-out = engine.process(OP["clip"], {"OVERLAY": MASK}, m, QgsProcessingFeedback())
-plan = engine.make_plan(empty, OP["clip"], {}, f, out, False)
+chk = engine.validate(empty, OP["clip"], {"OVERLAY": MASK}, False, False)
+plan = engine.analyze(engine.Snap(empty), OP["clip"], {"OVERLAY": MASK}, {"OVERLAY": engine.Snap(MASK)},
+                      False, chk, True, QgsProcessingFeedback())
 assert plan.total_after == 0 and plan.risky and any("VAZIA" in w for w in plan.warnings)
 print("ok  recusas e aviso de resultado vazio")
+
+# --- correção automática: máscara e camada com geometria inválida (laço/"gravata")
+bow_mask = mem("Polygon", ["POLYGON((5 -5,25 15,25 -5,5 15,5 -5))"], "mascara invalida"); P.addMapLayer(bow_mask)
+bad = mem("Polygon", ["POLYGON((0 0,10 10,10 0,0 10,0 0))"] + SQUARES[1:], "bad"); P.addMapLayer(bad)
+plan, *_ = run(bad, "clip", {"OVERLAY": bow_mask})
+assert all(f.geometry().isGeosValid() for f in bad.getFeatures()) and count_ok(bow_mask)
+bad2 = mem("Polygon", ["POLYGON((0 0,10 10,10 0,0 10,0 0))"] + SQUARES[1:], "bad2"); P.addMapLayer(bad2)
+chk = engine.validate(bad2, OP["clip"], {"OVERLAY": bow_mask}, False, False, autofix=False)
+try:
+    engine.analyze(engine.Snap(bad2), OP["clip"], {"OVERLAY": bow_mask}, {"OVERLAY": engine.Snap(bow_mask)},
+                   False, chk, False, QgsProcessingFeedback())
+    raise SystemExit("sem correção o GEOS deveria falhar")
+except engine.InPlaceError as e:
+    assert "Corrigir problemas comuns" in str(e), e
+assert len(chk.warnings) == 2, chk.warnings  # sem correção: avisa sobre a camada e a máscara
+print("ok  correção automática de geometrias inválidas (máscara original intacta)")
 
 # --- busca de camadas por nome exato ou parecido
 from inplace_tools.dialog import name_matches  # noqa: E402

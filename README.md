@@ -3,7 +3,7 @@
 Aplica recorte, dissolver, buffer etc. **na própria camada do projeto**: mesmo ID, mesma simbologia,
 rótulos e layouts. Nenhuma camada nova aparece no painel. Várias camadas de uma vez com a mesma máscara.
 
-![Janela](docs/janela.png)
+![Janela](docs/janela.png) ![Detalhes de uma camada](docs/detalhes.png)
 
 ## Instalação
 1. Baixe `inplace_tools.zip` (raiz deste repositório).
@@ -16,19 +16,35 @@ Gerar o ZIP a partir do código: `git archive -o inplace_tools.zip HEAD inplace_
 1. **Operação** — clique num dos 12 blocos.
 2. **Camadas a modificar** — marque uma ou várias (as selecionadas no painel já vêm marcadas). A busca
    acha nomes exatos ou parecidos (ignora acentos e maiúsculas, aceita palavras soltas e pequenos erros
-   de digitação); camadas marcadas continuam sempre à vista. Camadas incompatíveis aparecem em itálico
+   de digitação); camadas marcadas continuam sempre à vista. “Só marcadas” esconde o resto. Camadas incompatíveis aparecem em itálico
    com o motivo; a camada de máscara nunca é modificada. O ícone à direita de cada camada mostra o
    estado dela em tempo real.
 3. **Parâmetros** — só os da operação escolhida; cada camada de máscara/sobreposição tem sua busca.
-4. **Abrangência e segurança** — camada inteira ou só feições selecionadas; backup; salvar na fonte.
+4. **Abrangência e segurança** — camada inteira ou só feições selecionadas; backup; salvar na fonte;
+   corrigir problemas comuns automaticamente (ligado por padrão).
 5. **Conferir** mostra, sem alterar nada, `antes → depois` por camada e os avisos.
    **Aplicar na camada original** executa e pede confirmação se houver exclusões, resultado vazio,
    mudança estrutural ou gravação na fonte.
 
 O painel de etapas mostra **Validar › Processar › Conferir › Backup › Aplicar**: um ícone geral por etapa
 (linha *Geral*) e um por camada, mais uma linha de status com o percentual durante o processamento.
-Verde = ok, amarelo = aviso (passe o mouse), vermelho = erro, cinza = pulada. Os ícones das operações
-são os nativos do QGIS.
+Verde = ok, amarelo = aviso, vermelho = erro, cinza = não executada. **Clique em qualquer ícone** (ou no
+nome da camada) para abrir os detalhes: o que aconteceu, o que foi corrigido, onde ficou o backup. Os
+ícones das operações são os nativos do QGIS.
+
+Todo o processamento roda **em segundo plano** (aparece na barra de tarefas do QGIS e pode ser
+cancelado); o QGIS continua utilizável. Só o passo final de aplicar no buffer de edição roda na thread
+principal, como o QGIS exige.
+
+### Correção automática de problemas comuns
+| Problema | O que a ferramenta faz |
+|---|---|
+| Geometria inválida na camada | Corrige antes de processar (o resultado aplicado já sai válido) |
+| Geometria inválida na máscara/sobreposição | Corrige numa cópia; a camada original não é alterada |
+| Geometria inválida no resultado | Corrige antes de aplicar |
+| “Salvar na fonte” com edições suas pendentes | Não salva: deixa no modo de edição, para não gravar suas edições junto |
+
+Desligando a opção, esses casos viram avisos (amarelo) ou erro com a explicação.
 
 ## Operações
 | Operação | Algoritmo nativo | Geometrias |
@@ -67,8 +83,8 @@ são os nativos do QGIS.
 - Reprojetar e mudanças de tipo de geometria exigem camada inteira e fora do modo de edição.
 - Em camada de parte única, resultados multipartes viram várias feições (há aviso).
 - Simbologia baseada em regras/campos pode precisar de ajuste após mudança de geometria ou dissolver.
-- Processamento roda na thread da interface; em bases muito grandes a janela fica ocupada (Cancelar
-  funciona entre as atualizações de progresso).
+- Aplicar o resultado no buffer de edição roda na thread principal (exigência do QGIS); em camadas com
+  centenas de milhares de feições essa etapa final pode levar alguns segundos.
 - Operações de atributos (renomear campos, calculadora etc.) não foram incluídas: o QGIS já as faz
   direto na camada.
 
