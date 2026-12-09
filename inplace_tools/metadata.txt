@@ -1,0 +1,12 @@
+[general]
+name=InPlace Tools
+qgisMinimumVersion=4.0
+description=Geoprocessamento direto na camada original, sem criar novas camadas no projeto.
+about=Recortar, dissolver, interseção, diferença, buffer, simplificar, corrigir, suavizar, reprojetar, remover duplicadas, dividir e extrair por localização aplicados na própria camada — preservando ID, simbologia, rótulos e layouts. Várias camadas de uma vez com a mesma máscara, backup automático e desfazer (Ctrl+Z).
+version=0.1.0
+author=Pedro Moreli
+email=noreply@example.com
+category=Vector
+icon=icons/plugin.svg
+tags=processing,clip,in-place,vector,editing
+experimental=True

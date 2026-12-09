@@ -1,0 +1,75 @@
+# InPlace Tools — geoprocessamento direto na camada (QGIS 4 / Qt6)
+
+Aplica recorte, dissolver, buffer etc. **na própria camada do projeto**: mesmo ID, mesma simbologia,
+rótulos e layouts. Nenhuma camada nova aparece no painel. Várias camadas de uma vez com a mesma máscara.
+
+![Janela](docs/janela.png)
+
+## Instalação
+1. Baixe `inplace_tools.zip` (raiz deste repositório).
+2. QGIS → *Complementos › Gerenciar e instalar complementos › Instalar a partir do ZIP*.
+3. Abra pelo ícone na barra, por *Vetor › InPlace Tools* ou clicando com o botão direito numa camada vetorial.
+
+Gerar o ZIP a partir do código: `git archive -o inplace_tools.zip HEAD inplace_tools/`
+
+## Uso
+1. **Operação** — clique num dos 12 blocos.
+2. **Camadas a modificar** — marque uma ou várias (as selecionadas no painel já vêm marcadas). Camadas
+   incompatíveis com a operação ficam acinzentadas; a camada de máscara nunca é modificada.
+3. **Parâmetros** — só os da operação escolhida.
+4. **Abrangência e segurança** — camada inteira ou só feições selecionadas; backup; salvar na fonte.
+5. **Conferir** mostra, sem alterar nada, `antes → depois` por camada e os avisos.
+   **Aplicar na camada original** executa e pede confirmação se houver exclusões, resultado vazio,
+   mudança estrutural ou gravação na fonte.
+
+O painel de etapas mostra **Validar › Processar › Conferir › Backup › Aplicar**: um ícone geral por etapa
+(linha *Geral*) e um por camada. Verde = ok, amarelo = aviso (passe o mouse), vermelho = erro,
+cinza = pulada.
+
+## Operações
+| Operação | Algoritmo nativo | Geometrias |
+|---|---|---|
+| Recortar | `native:clip` | todas |
+| Diferença | `native:difference` | todas |
+| Interseção (opcional: incorporar campos com prefixo) | `native:intersection` | todas |
+| Extrair por localização | `native:extractbylocation` | todas |
+| Dissolver (por campos ou tudo) | `native:dissolve` | todas |
+| Buffer | `native:buffer` | todas |
+| Simplificar | `native:simplifygeometries` | linhas, polígonos |
+| Suavizar | `native:smoothgeometry` | linhas, polígonos |
+| Corrigir geometrias | `native:fixgeometries` | todas |
+| Reprojetar | `native:reprojectlayer` | todas (camada inteira) |
+| Remover duplicadas | `native:deleteduplicategeometries` | todas |
+| Dividir com linhas | `native:splitwithlines` | linhas, polígonos |
+
+## Como funciona
+- O algoritmo roda numa **cópia em memória**, nunca registrada no projeto, levando o `fid` original num
+  campo auxiliar. O resultado volta para a camada como alteração/exclusão/inclusão de feições
+  **no buffer de edição**, num único comando (Ctrl+Z desfaz). Feições preservam seus IDs sempre que
+  existe correspondência; feições novas (divisão, multipartes) recebem chave primária nova.
+- Por padrão o resultado **fica no modo de edição** para você revisar e salvar. Com “Salvar na fonte”,
+  o plugin grava — e se recusa a fazê-lo se a camada já tinha edições suas pendentes.
+- **Mudança estrutural** (buffer de pontos/linhas, reprojeção): a fonte original não é tocada; o
+  resultado é gravado num GeoPackage novo ao lado dela (`<nome>_<data>.gpkg`) e a camada passa a apontar
+  para ele com o **mesmo ID** (layouts, temas e legendas continuam ligados). Em camadas de memória, os
+  dados são trocados no próprio provedor.
+- **Backup** (padrão: ligado, pasta configurável): Shapefile → copia todos os arquivos auxiliares;
+  GeoPackage/PostGIS/memória → exporta só aquela tabela para um `.gpkg` (nunca copia o banco inteiro).
+- Geometrias inválidas **não** são descartadas silenciosamente (o Processing faria isso por padrão);
+  elas são processadas e contadas nos avisos.
+
+## Limitações conhecidas
+- Mudança estrutural só em OGR (arquivo) e memória; em PostGIS é recusada com aviso.
+- Reprojetar e mudanças de tipo de geometria exigem camada inteira e fora do modo de edição.
+- Em camada de parte única, resultados multipartes viram várias feições (há aviso).
+- Simbologia baseada em regras/campos pode precisar de ajuste após mudança de geometria ou dissolver.
+- Processamento roda na thread da interface; em bases muito grandes a janela fica ocupada (Cancelar
+  funciona entre as atualizações de progresso).
+- Operações de atributos (renomear campos, calculadora etc.) não foram incluídas: o QGIS já as faz
+  direto na camada.
+
+## Testes
+`python3 tests/test_engine.py` (precisa do PyQGIS) cria dados descartáveis e confere: mesmo ID e mesma
+quantidade de camadas no projeto, igualdade com o algoritmo nativo, outra tabela do mesmo GeoPackage
+intacta, backup com arquivos auxiliares, desfazer, múltiplas camadas, só selecionadas, divisão com PK
+nova, interseção com campos, troca de fonte em buffer de pontos e reprojeção, recusas e resultado vazio.
