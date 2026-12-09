@@ -22,26 +22,49 @@ STEPS = ("Validar", "Processar", "Conferir", "Backup", "Aplicar")
 GEOM_NAME = {PT: "pontos", LN: "linhas", PG: "polígonos"}
 
 QSS = """
-QDialog { background: #ffffff; color: #374151; }
-QLabel#title { font-size: 13pt; font-weight: 600; color: #1f2937; }
-QLabel#sub, QLabel#hint { color: #6b7280; }
-QLabel#sec { font-weight: 600; color: #4b5563; padding-top: 2px; }
-QLabel#num { background: #4b5563; color: #fff; border-radius: 9px; font-weight: 600; }
-QFrame#card { background: #f6f7f9; border: 1px solid #e6e8eb; border-radius: 10px; }
-QToolButton#op { background: #ffffff; border: 1px solid #e3e5e8; border-radius: 8px;
-                 padding: 5px 2px; color: #4b5563; }
-QToolButton#op:hover { border-color: #b9bec5; }
-QToolButton#op:checked { background: #e7e9ec; border: 1px solid #8f959d; color: #111827; font-weight: 600; }
-QListWidget { background: #ffffff; border: 1px solid #e3e5e8; border-radius: 8px; padding: 2px; }
-QListWidget::item { padding: 2px; }
-QPushButton { background: #ffffff; border: 1px solid #d3d6db; border-radius: 7px; padding: 6px 14px; }
+* { font-family: Arial; font-size: 9pt; color: #000000; }
+QDialog { background: #ffffff; }
+QLabel#title { font-size: 14pt; font-weight: bold; }
+QLabel#hint { font-size: 8pt; }
+QLabel#sec { font-size: 10pt; font-weight: bold; }
+QLabel#num { background: #e4e6e9; border-radius: 10px; font-weight: bold; }
+QFrame#card { background: #f5f6f7; border: 1px solid #e1e3e6; border-radius: 10px; }
+QFrame#card QLabel { background: transparent; }
+
+QToolButton#op { background: #ffffff; border: 1px solid #dcdfe3; border-radius: 8px; padding: 6px 2px 4px 2px; min-height: 46px; }
+QToolButton#op:hover { background: #fafafa; border-color: #a9aeb5; }
+QToolButton#op:checked { background: #e4e6e9; border: 1px solid #6b7280; font-weight: bold; }
+
+QListWidget { background: #ffffff; border: 1px solid #d4d7dc; border-radius: 6px; padding: 3px; outline: 0; }
+QListWidget::item { padding: 3px 4px; border-radius: 4px; }
+QListWidget::item:hover { background: #f3f4f6; }
+QListWidget::item:selected { background: #e4e6e9; }
+
+QLineEdit, QComboBox, QAbstractSpinBox {
+    background: #ffffff; border: 1px solid #d4d7dc; border-radius: 6px;
+    min-height: 24px; padding: 0 8px; selection-background-color: #d4d7dc; selection-color: #000000; }
+QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus { border-color: #6b7280; }
+QComboBox::drop-down { border: none; width: 22px; }
+QComboBox::down-arrow { image: url(@ICONS@/chev_down.svg); width: 10px; height: 10px; }
+QComboBox QAbstractItemView { background: #ffffff; border: 1px solid #d4d7dc; selection-background-color: #e4e6e9; }
+QAbstractSpinBox { padding-right: 22px; }
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {
+    subcontrol-origin: border; width: 20px; border: none; background: transparent; }
+QAbstractSpinBox::up-button { subcontrol-position: top right; }
+QAbstractSpinBox::down-button { subcontrol-position: bottom right; }
+QAbstractSpinBox::up-arrow { image: url(@ICONS@/chev_up.svg); width: 9px; height: 9px; }
+QAbstractSpinBox::down-arrow { image: url(@ICONS@/chev_down.svg); width: 9px; height: 9px; }
+
+QPushButton { background: #ffffff; border: 1px solid #cfd3d8; border-radius: 7px; padding: 0 16px; min-height: 30px; }
 QPushButton:hover { background: #f3f4f6; }
-QPushButton#primary { background: #4b5563; color: #ffffff; border-color: #4b5563; font-weight: 600; }
-QPushButton#primary:hover { background: #374151; }
-QPushButton:disabled { color: #a3a8af; background: #f3f4f6; border-color: #e5e7eb; }
-QProgressBar { border: none; background: #e9ebee; border-radius: 2px; max-height: 4px; }
+QPushButton#primary { background: #e4e6e9; border: 1px solid #6b7280; font-weight: bold; }
+QPushButton#primary:hover { background: #d9dce0; }
+QPushButton:disabled { background: #f5f6f7; border-color: #e5e7eb; }
+QToolButton { background: #ffffff; border: 1px solid #d4d7dc; border-radius: 6px; min-height: 24px; min-width: 24px; }
+QToolButton:hover { background: #f3f4f6; }
+QProgressBar { border: none; background: #eceef0; border-radius: 2px; max-height: 4px; }
 QProgressBar::chunk { background: #6b7280; border-radius: 2px; }
-"""
+""".replace("@ICONS@", ICONS.as_posix())
 
 
 def icon(name):
@@ -71,7 +94,7 @@ class StepBoard(QFrame):
         super().__init__()
         self.setObjectName("card")
         self.grid = QGridLayout(self)
-        self.grid.setContentsMargins(10, 8, 10, 8)
+        self.grid.setContentsMargins(12, 10, 12, 10)
         self.grid.setHorizontalSpacing(6)
         self.grid.setVerticalSpacing(3)
         self.general = []
@@ -110,6 +133,7 @@ class StepBoard(QFrame):
         for row in self.rows:
             for w in row["widgets"]:
                 self.grid.removeWidget(w)
+                w.hide()
                 w.deleteLater()
         self.rows = []
         for r, name in enumerate(names, start=1):
@@ -174,6 +198,7 @@ class InPlaceDialog(QDialog):
         self.setMinimumWidth(640)
         root = QVBoxLayout(self)
         root.setSpacing(8)
+        root.setContentsMargins(16, 14, 16, 14)
 
         # cabeçalho
         head = QHBoxLayout()
@@ -195,7 +220,7 @@ class InPlaceDialog(QDialog):
         # 1. operação
         root.addLayout(self._section(1, "Operação"))
         grid = QGridLayout()
-        grid.setSpacing(5)
+        grid.setSpacing(6)
         self.op_group = QButtonGroup(self)
         for i, op in enumerate(OPS):
             b = QToolButton()
@@ -205,7 +230,8 @@ class InPlaceDialog(QDialog):
             b.setIconSize(QSize(24, 24))
             b.setCheckable(True)
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
-            b.setMinimumSize(QSize(96, 58))
+            b.setMinimumWidth(96)
+            b.setFixedHeight(58)
             b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             b.setToolTip(op.hint)
             self.op_group.addButton(b, i)
@@ -219,7 +245,7 @@ class InPlaceDialog(QDialog):
         root.addLayout(self._section(2, "Camadas a modificar",
                                      "marque várias para usar a mesma máscara"))
         self.layers = QListWidget()
-        self.layers.setFixedHeight(92)
+        self.layers.setFixedHeight(100)
         self.layers.setIconSize(QSize(16, 16))
         root.addWidget(self.layers)
 
@@ -228,8 +254,11 @@ class InPlaceDialog(QDialog):
         self.param_card = QFrame()
         self.param_card.setObjectName("card")
         self.form = QFormLayout(self.param_card)
-        self.form.setContentsMargins(10, 8, 10, 8)
-        self.form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self.form.setContentsMargins(12, 10, 12, 10)
+        self.form.setHorizontalSpacing(12)
+        self.form.setVerticalSpacing(8)
+        self.form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         root.addWidget(self.param_card)
 
         # 4. abrangência e segurança
@@ -237,7 +266,10 @@ class InPlaceDialog(QDialog):
         card = QFrame()
         card.setObjectName("card")
         cg = QGridLayout(card)
-        cg.setContentsMargins(10, 8, 10, 8)
+        cg.setContentsMargins(12, 10, 12, 10)
+        cg.setHorizontalSpacing(12)
+        cg.setVerticalSpacing(8)
+        cg.setColumnStretch(1, 1)
         self.rb_all = QRadioButton("Camada inteira")
         self.rb_sel = QRadioButton("Só feições selecionadas")
         self.rb_all.setChecked(True)
@@ -264,6 +296,7 @@ class InPlaceDialog(QDialog):
         self.progress.setTextVisible(False)
         root.addWidget(self.progress)
 
+        root.addStretch(1)
         # botões
         btns = QHBoxLayout()
         self.btn_close = QPushButton("Fechar")
@@ -272,7 +305,7 @@ class InPlaceDialog(QDialog):
         self.btn_apply = QPushButton("Aplicar na camada original")
         self.btn_apply.setObjectName("primary")
         self.btn_apply.setToolTip("Os dados da(s) camada(s) marcada(s) serão modificados.")
-        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.hide()
         btns.addWidget(self.btn_close)
         btns.addStretch(1)
         for b in (self.btn_cancel, self.btn_check, self.btn_apply):
@@ -296,7 +329,7 @@ class InPlaceDialog(QDialog):
         row = QHBoxLayout()
         num = QLabel(str(n))
         num.setObjectName("num")
-        num.setFixedSize(18, 18)
+        num.setFixedSize(20, 20)
         num.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl = QLabel(text)
         lbl.setObjectName("sec")
@@ -358,14 +391,22 @@ class InPlaceDialog(QDialog):
             return
         excluded = {w.currentLayer().id() for w in self.param_widgets.values()
                     if isinstance(w, QgsMapLayerComboBox) and w.currentLayer()}
+        self.layers.blockSignals(True)
         for i in range(self.layers.count()):
             it = self.layers.item(i)
             lyr = QgsProject.instance().mapLayer(it.data(Qt.ItemDataRole.UserRole))
             ok = lyr and lyr.geometryType() in self.op.geoms and lyr.id() not in excluded
             flags = it.flags()
             it.setFlags(flags | Qt.ItemFlag.ItemIsEnabled if ok else flags & ~Qt.ItemFlag.ItemIsEnabled)
-            it.setToolTip("" if ok else ("É a camada de sobreposição." if lyr and lyr.id() in excluded
-                                         else f"‘{self.op.label}’ não se aplica a {GEOM_NAME.get(lyr.geometryType(), 'esta geometria') if lyr else ''}."))
+            why = "" if ok else ("camada de sobreposição" if lyr and lyr.id() in excluded
+                                 else f"não se aplica a {GEOM_NAME.get(lyr.geometryType(), 'esta geometria')}" if lyr else "")
+            it.setText(lyr.name() + (f"   — {why}" if why else "") if lyr else it.text())
+            font = it.font()
+            font.setItalic(not ok)
+            it.setFont(font)
+            it.setToolTip(why)
+        self.layers.blockSignals(False)
+        self.layers.viewport().update()
 
     def on_op(self, idx):
         op = OPS[idx]
@@ -477,7 +518,7 @@ class InPlaceDialog(QDialog):
             w.setEnabled(not busy)
         for b in self.op_group.buttons():
             b.setEnabled(not busy)
-        self.btn_cancel.setEnabled(busy)
+        self.btn_cancel.setVisible(busy)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor) if busy else QApplication.restoreOverrideCursor()
 
     def run(self, apply):
@@ -492,6 +533,7 @@ class InPlaceDialog(QDialog):
         s.setValue("inplace_tools/backup_dir", self.backup_dir.filePath())
 
         self.board.reset([l.name() for l in layers])
+        self.adjustSize()
         self.board.set_overall("running", f"{op.label}: processando {len(layers)} camada(s)…")
         self._busy(True)
         self.feedback = QgsProcessingFeedback()
